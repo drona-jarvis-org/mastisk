@@ -138,6 +138,10 @@ class AgentConfig(BaseModel):
     max_tools_exposed: int = 7
     memories_in_context: int = 6
     history_turns: int = 6
+    # Below this, recall found nothing that really answers the question and an assertion about a
+    # command or version is the model guessing from its weights. Unrelated hits score ~1.3-1.5,
+    # a real match 2.3+.
+    grounding_score: float = 2.0
     skill_hint_similarity: float = 0.78
 
 

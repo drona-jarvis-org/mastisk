@@ -47,6 +47,67 @@ _NO_TOOL_NUDGE = (
 )
 
 
+# The model has no "I do not know" state. Asked about `git ls-files --topological-order` — a flag it
+# had invented minutes earlier and which does not exist — it wrote a confident paragraph explaining
+# what the flag does. Asked what the `uv` package manager is, it answered "pip". Nothing in a
+# transformer measures whether it knows; it emits its most likely continuation either way, and an
+# empty memory just means nothing competes with the guess.
+#
+# Two symptoms of that are detectable, and both were observed on this machine:
+#   1. It writes "as of my knowledge cutoff" — a staleness warning it raises and then ignores. Asked
+#      for the newest macOS it searched, found Tahoe 26, and still led with trained-belief Sequoia.
+#   2. It explains a command, flag or version with no memory of it and no tool call to check.
+_STALE_HEDGE = re.compile(
+    # "knowledge" is optional: live, it hedged with the bare "as of my cutoff" and slipped straight
+    # through a version of this that required it.
+    r"\bas of (?:my|the)\s+(?:last\s+)?(?:knowledge|training|data)?\s*(?:cut-?off|update)\b"
+    r"|\bmy (?:(?:knowledge|training)\s+)?(?:cut-?off|training data)\b"
+    r"|\b(?:based on|according to) my (?:knowledge|training|training data)\b"
+    r"|\b(?:knowledge|training) cut-?off\b"
+    r"|\bcannot confirm (?:if|whether) (?:any )?newer\b", re.I)
+
+# A claim about a command, flag, version or release: the class of fact whose training goes stale.
+# Deliberately narrow — reasoning and arithmetic ("9 times 9 is 81") must not trip it.
+_TECH_CLAIM = re.compile(
+    r"\bthe\s+`?[a-z][\w./-]*(?:\s+[a-z][\w./-]+){0,3}`?\s+(?:command|flag|option|tool|subcommand)\b"
+    r"|\bversion\s+\d|\bv\d+\.\d+\b"
+    r"|\s--[a-z][\w-]{2,}\b"
+    r"|\b(?:is|was) released in\b", re.I)
+
+_UNGROUNDED_NUDGE = (
+    "You have no memory of this and you called no tool, so that answer is a guess — and a guess about "
+    "a command or a version is exactly how you end up explaining a flag that does not exist.\n"
+    "Do one of these, now, in this order:\n"
+    "1. If a tool on this Mac can settle it — `system_info`, or `shell` with `--help` or `--version` — "
+    "run that. It is faster than the web and it is the truth about this machine.\n"
+    "2. If no local tool can, call `research`. That is what it is for — use it rather than give up, "
+    "and what it finds is saved, so you pay for it once.\n"
+    "3. Only once both have failed, say plainly that you do not know. That is a complete answer, and "
+    "a better one than a confident guess.")
+
+_STALE_NUDGE = (
+    "You just said your own training may be out of date — so do not answer from it. Call `research` "
+    "or `web_search` and answer from what comes back. If there are already search results above, use "
+    "them: they are current and your training is not. Never lead with what you remember and leave the "
+    "search result as an afterthought, and do not write \"as of my knowledge cutoff\" at all.")
+
+# Appended once after the first web result. The model treated a correct retrieved fact as a footnote
+# to its trained belief; retrieval is useless if what it returns loses to the weights.
+_EVIDENCE_FIRST = (
+    "Those results came from the web just now. Your training data is older and, on anything that has "
+    "changed since, simply wrong. Answer from the results above, not from memory.")
+
+
+def claims_stale_knowledge(answer: str) -> bool:
+    """True when the model itself flagged its knowledge as possibly out of date."""
+    return bool(_STALE_HEDGE.search(answer))
+
+
+def asserts_tech_fact(answer: str) -> bool:
+    """True when the answer asserts something about a command, flag or version."""
+    return bool(_TECH_CLAIM.search(answer))
+
+
 def claims_completed_action(answer: str) -> bool:
     """True if the text asserts that something was done — a claim only a tool call can earn."""
     return bool(_CLAIMS_DONE.search(answer))
@@ -140,6 +201,9 @@ class Agent:
                 model_used = self.cfg.llm.fast_model
             except LLMError as e:
                 log.info("fast model failed (%s); falling back to main model", e)
+        # Did memory actually have anything, or is the model about to answer from its weights alone?
+        # Unrelated hits land around 1.3-1.5 and a real match at 2.3+, so the line sits between.
+        grounded = any(r.score >= self.cfg.agent.grounding_score for r in mem_res.items)
         # Laya's own read of the request: did the user ask for something to *happen*?
         action_expected = (decision.intent != "chat"
                            or float(decision.signals.get("needs_action") or 0.0) >= 0.5
@@ -148,8 +212,14 @@ class Agent:
             log.info("fast answer claimed an action with no tool call; re-running with tools")
             self.on_event("unearned_claim", {"answer": answer[:200], "stage": "fast"})
             answer = ""  # fall through to the tool loop rather than ship the claim
+        if answer and (claims_stale_knowledge(answer) or (not grounded and asserts_tech_fact(answer))):
+            log.info("fast answer asserted an ungrounded fact; re-running with tools")
+            self.on_event("ungrounded_claim", {"answer": answer[:200], "stage": "fast"})
+            answer = ""
 
         nudged = False
+        probed = False  # the "you are guessing" pushback, also fired at most once
+        told_evidence_first = False
         seen: dict[str, int] = {}
         for _ in range(0 if answer else self.cfg.agent.max_steps):
             try:
@@ -169,6 +239,21 @@ class Agent:
                     messages.append({"role": "user", "content": _NO_TOOL_NUDGE})
                     answer = ""
                     continue
+                if answer and not probed:
+                    stale = claims_stale_knowledge(answer)
+                    guessing = not steps and not grounded and asserts_tech_fact(answer)
+                    if stale or guessing:
+                        # Once only, exactly like the action pushback: a second refusal is taken as a
+                        # real answer, so a false positive costs one round trip and never loops.
+                        probed = True
+                        self.on_event("ungrounded_claim",
+                                      {"answer": answer[:200], "stage": "loop",
+                                       "why": "stale" if stale else "no memory, no tool"})
+                        messages.append(self._assistant_msg(resp))
+                        messages.append({"role": "user",
+                                         "content": _STALE_NUDGE if stale else _UNGROUNDED_NUDGE})
+                        answer = ""
+                        continue
                 if answer:
                     break
                 messages.append({"role": "user", "content": "Please give your final answer now."})
@@ -186,6 +271,10 @@ class Agent:
                                                "decision": result.meta.get("decision")})
                 steps.append(Step(call, result))
                 messages.append(self._tool_msg(call, result))
+                tool = self.registry.get(call.name)
+                if result.ok and not told_evidence_first and tool is not None and tool.taints:
+                    told_evidence_first = True
+                    messages.append({"role": "user", "content": _EVIDENCE_FIRST})
         else:
             if not answer:
                 answer = self._final_without_tools(messages)

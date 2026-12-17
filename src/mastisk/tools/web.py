@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import time
 from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import urlparse
@@ -25,10 +26,25 @@ def _web_search(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         from ddgs import DDGS
     except ImportError:  # pragma: no cover
         return ToolResult(False, "Web search needs the 'ddgs' package: pip install ddgs")
-    try:
-        results = DDGS(timeout=int(ctx.cfg.web.timeout_s)).text(args["query"], max_results=n) or []
-    except Exception as e:  # noqa: BLE001
-        return ToolResult(False, f"Search failed: {e}")
+    # Retried like research's search: DuckDuckGo rate-limits intermittently, and reporting that first
+    # empty result as fact is what sends the model back to its stale training with a hedge.
+    results: list[dict[str, Any]] = []
+    err: Exception | None = None
+    for attempt in range(3):
+        try:
+            results = DDGS(timeout=int(ctx.cfg.web.timeout_s)).text(args["query"], max_results=n) or []
+            err = None
+        except Exception as e:  # noqa: BLE001
+            err, results = e, []
+        if results:
+            break
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    if err is not None and not results:
+        return ToolResult(False, f"Search failed: {err}")
+    if not results:
+        return ToolResult(False, "No results after three tries. Say you could not find it — do not "
+                                 "fall back on your training and do not guess.")
     lines = []
     for i, r in enumerate(results, 1):
         url = r.get("href") or r.get("url") or ""
