@@ -106,6 +106,48 @@ _EVIDENCE_FIRST = (
     "contradict what you were about to say, they are right and you are wrong. Keep to what they "
     "actually say; do not pad the answer out with detail they do not contain.")
 
+# The user is the one source here that outranks everything else. Asked for a battery cycle count it
+# answered "1,380" — the real figure was 295, and the tool it called cannot report cycle counts at
+# all. Told that is wrong, the model's instinct is to apologise and reword the same invention, because
+# nothing about being contradicted changes where it is getting the answer from. This does.
+_CORRECTED = (
+    "The user has just told you your last answer was wrong. They are right: treat every part of it as "
+    "false, and do not repeat any of it, reworded or hedged.\n"
+    "You got it wrong because you did not have the answer and wrote one anyway. Apologising changes "
+    "nothing — the next answer comes out of the same empty hand unless you go and find out.\n"
+    "So: do not answer from memory this turn. Call `research` to look up how to get this right, or run "
+    "the command that actually settles it, and answer only from what comes back. If the tool you used "
+    "last time could not have contained the answer, use a different one.\n"
+    "`research` on its own is not an answer. It tells you *how* — you then have to do it, in this same "
+    "turn: run the command it names and report what that prints. Stopping after the lookup to say you "
+    "cannot find out, when the lookup just told you how, is the same failure in a politer voice.\n"
+    "If you genuinely cannot get at it, say so plainly — that is a better answer than the one you just "
+    "gave. But say it only after you have tried.")
+
+# "that's wrong", "thats not right", "you made that up". Deliberately narrow: it must name the answer
+# as wrong, so "what is wrong with my disk?" and "I ran the wrong command" do not trip it.
+_SUBJ = r"(?:that|this|it|you|answer|the answer)"
+# `['’]?re` is not decoration. "you're wrong" has no space after "you", so a copula that knows only
+# `'s` and ` are ` leaves the commonest phrasing of the lot unmatched — as it did, until a test said so.
+_COPULA = r"(?:['’]?s|['’]?re|\s+(?:is|are|was|were))?"
+_CORRECTION = re.compile(
+    rf"\b{_SUBJ}{_COPULA}\s+(?:completely\s+|totally\s+|just\s+|all\s+|still\s+)?"
+    r"(?:wrong|incorrect|false|made\s+up|fabricated|rubbish|nonsense|a\s+lie|hallucinat\w*)\b"
+    rf"|\b{_SUBJ}{_COPULA}\s+not\s+(?:right|correct|true|accurate)\b"
+    r"|\b(?:wrong|incorrect|false)\s+answer\b"
+    r"|\byou\s+(?:made\s+(?:that|it|this)\s+up|lied)\b"
+    r"|\bthat\s+(?:is|was)\s+not\s+what\s+i\s+asked\b", re.I)
+
+
+def is_correction(message: str) -> bool:
+    """True when the user is telling us the last answer was wrong.
+
+    Only meaningful with a previous answer to be wrong about, which the caller checks. Without that
+    guard "you are wrong about needing sudo here" — a remark inside a first question — would retract
+    memories belonging to no turn at all.
+    """
+    return bool(_CORRECTION.search(message))
+
 
 # Grounding by score alone is not grounding. Asked what `uv tool dir` does, recall returned two
 # episodes of an earlier `uv python pin` conversation at 2.10 and 2.09 — over the threshold — so the
@@ -259,6 +301,8 @@ class Agent:
         self.ctx = ToolContext(cfg=cfg, brain=brain, session_id=self.session_id, confirm=confirm,
                                llm=llm, ask=ask)
         self.history: list[dict[str, Any]] = []
+        # What the previous turn wrote into memory, so that being told it was wrong can take it back.
+        self._last_stored: list[str] = []
         mode = cfg.llm.tool_mode
         self.tool_mode = "native" if mode in {"auto", "native"} else "json"
         self.profile = brain.store.kv_get("machine_profile", "") or ""
@@ -268,6 +312,11 @@ class Agent:
         t0 = time.perf_counter()
         self.ctx.tainted = False  # taint is per task
         self.ctx.asked.clear()  # and so is "what have I already asked you?"
+        # Before recall, not after: the wrong answer was filed as an episode last turn, and left in
+        # place it comes straight back as "relevant memory" to be defended on the retry.
+        correcting = bool(self.history) and is_correction(user_msg)
+        if correcting:
+            self._retract_last_turn()
         mem_res = self.brain.recall(user_msg, k=self.cfg.agent.memories_in_context,
                                     kinds=[Kind.EPISODIC, Kind.SEMANTIC, Kind.CORE])
         skills = skill_hints(self.brain, user_msg, self.cfg.agent.skill_hint_similarity)
@@ -275,6 +324,15 @@ class Agent:
         self.on_event("recall", {"tier": mem_res.tier, "ms": mem_res.elapsed_ms, "count": len(mem_res.items),
                                  "skills": len(skills)})
         decision = self.decider.decide(user_msg, route)
+        if correcting:
+            # "that's wrong" is three words and routes like small talk, straight to the fast model
+            # with no tools — which is precisely the path that produced the wrong answer. Research is
+            # `always_available`, so it is normally in the list already; small talk is the one route
+            # that arrives with nothing, and that is the route a bare correction takes.
+            decision.fast_answer = False
+            if "research" not in decision.tools:
+                decision.tools = [*decision.tools, "research"]
+            self.on_event("corrected", {"retracted": len(self._last_stored)})
         self.on_event("decide", {"source": decision.source, "intent": decision.intent,
                                  "complexity": decision.complexity, "fast": decision.fast_answer,
                                  "tools": decision.tools, "signals": decision.signals})
@@ -284,6 +342,8 @@ class Agent:
         messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
         messages += self.history[-2 * self.cfg.agent.history_turns:]
         messages.append({"role": "user", "content": user_msg})
+        if correcting:
+            messages.append({"role": "user", "content": _CORRECTED})
 
         steps: list[Step] = []
         answer = ""
@@ -456,9 +516,31 @@ class Agent:
             return f"Stopped after {self.cfg.agent.max_steps} steps ({e})."
 
     # ------------------------------------------------------------------ learning
+    def _retract_last_turn(self) -> None:
+        """Take back what the turn the user just contradicted wrote into memory.
+
+        Both halves of it. The episode is the louder one — "Outcome: the cycle count is 1,380" is
+        stored as something that happened, and comes back on the retry as a memory to be consistent
+        with, so the correction would be arguing with the model's own notes. The skill matters less
+        often but is worse when it lands, because a procedure for getting a wrong answer gets offered
+        as a hint to every task that looks like this one.
+
+        Hard-deleted, not made dormant. The user did not say it had gone stale; they said it was
+        never true, and there is nothing in it worth keeping a tombstone for.
+        """
+        for mem_id in self._last_stored:
+            try:
+                self.brain.forget(mem_id, hard=True)
+            except Exception as e:  # noqa: BLE001 — a correction must never fail the turn
+                log.warning("could not retract %s: %s", mem_id[:8], e)
+        if self._last_stored:
+            log.info("user said the last answer was wrong; retracted %d memories", len(self._last_stored))
+        self._last_stored = []
+
     def _learn(self, user_msg: str, result: AgentResult) -> None:
         if _SMALL_TALK.match(user_msg) and not result.steps:
             return
+        self._last_stored = []
         try:
             actions = "; ".join(
                 f"{s.call.name}({_short_args(s.call)})->{'ok' if s.result.ok else 'failed: ' + s.result.output[:120]}"
@@ -470,8 +552,10 @@ class Agent:
             if not result.steps and claims_completed_action(result.answer):
                 outcome = "(claimed an action but called no tool — nothing was actually done)"
             episode = f"User asked: {user_msg[:400]}\nActions: {actions[:800]}\nOutcome: {outcome}"
-            self.brain.remember(episode, Kind.EPISODIC, source="agent",
-                                meta={"session": self.session_id, "tools": [s.call.name for s in result.steps]})
+            mem, _ = self.brain.remember(episode, Kind.EPISODIC, source="agent",
+                                         meta={"session": self.session_id,
+                                               "tools": [s.call.name for s in result.steps]})
+            self._last_stored.append(mem.id)
             declined = any(s.result.meta.get("decision") in {"declined", "deny"} for s in result.steps)
             if result.steps and not declined:
                 learned = learn_skill(self.brain, user_msg, [s.call for s in result.steps],
@@ -480,6 +564,11 @@ class Agent:
                                       judge=make_judge(self.llm, self.cfg))
                 if learned:
                     result.learned_skill = learned[1]
+                    # Only a skill this turn created. "rehearsed" means an older skill matched and
+                    # had its count bumped; deleting that would throw away a procedure that has been
+                    # working for weeks because one answer built on it was wrong.
+                    if learned[1] == "new":
+                        self._last_stored.append(learned[0])
             # Every genuine failure is worth keeping: a refusal is the user's call, not the world's answer.
             for step in result.steps:
                 if step.result.ok or step.result.meta.get("decision") in NOT_A_LESSON:
