@@ -8,11 +8,12 @@ user "I'm unable to open applications" while holding a working `open` tool: it n
 from __future__ import annotations
 
 import pytest
-from conftest import FakeLLM, tool_call
+from conftest import FakeLLM, judged, tool_call
 
 from mastisk.agent import Agent
 from mastisk.agent.prompts import format_skills
-from mastisk.agent.skills import skill_hints, split_hints
+from mastisk.agent.skills import procedure_knew_the_answer, skill_hints, split_hints
+from mastisk.llm.base import ToolCall
 from mastisk.memory import Kind
 from mastisk.tools import ToolContext, build_registry
 from mastisk.tools.learning import RESEARCH
@@ -61,7 +62,7 @@ def test_a_failed_search_is_not_a_lesson(cfg, brain):
 
 
 def test_a_successful_turn_leaves_no_lesson(cfg, brain):
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo fine"), "It printed fine."])
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo fine"), "It printed fine.", judged()])
     res = agent.run("print fine")
     assert res.lessons == []
     assert res.learned_skill == "new"
@@ -154,7 +155,7 @@ def test_an_unverified_web_answer_is_outranked_by_a_skill_that_worked(cfg, brain
     web = next(m for m in ctx.brain.memories() if "unverified" in m.tags)
 
     # Not `echo opened`: a step whose output is its own argument is no longer filed as a skill.
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), "Opened it."])
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), "Opened it.", judged()])
     agent.run("open an app from the terminal on macOS")
     skill = next(m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed"))
     assert skill.importance > web.importance
@@ -387,7 +388,7 @@ def test_an_answer_that_admits_failure_is_not_a_skill(cfg, brain, answer):
 ])
 def test_an_ordinary_answer_still_files_the_skill(cfg, brain, answer):
     """The other half. These merely contain a negation; the task was done."""
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), answer])
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), answer, judged()])
     assert agent.run("find out the thing").learned_skill == "new"
 
 
@@ -396,7 +397,7 @@ def test_asking_the_user_is_never_a_step_in_a_skill(cfg, brain):
     know` was filed as web_search then ask_user, learned from a turn nobody answered."""
     llm = FakeLLM([tool_call("shell", command="uname"),
                    tool_call("ask_user", question="which one?"),
-                   "It is Darwin."])
+                   "It is Darwin.", judged()])
     agent = Agent(cfg, brain, llm, build_registry(include_web=False, include_mac=False),
                   confirm=lambda *a: True, ask=lambda q, r="": "the kernel one")
     res = agent.run("what is the kernel")
@@ -410,7 +411,7 @@ def test_the_same_call_twice_running_is_one_step(cfg, brain):
     should not teach the stutter."""
     agent, _ = make_agent(cfg, brain, [tool_call("system_info", topic="cpu"),
                                        tool_call("system_info", topic="cpu"),
-                                       "It is an M3."])
+                                       "It is an M3.", judged()])
     agent.run("what chip does this Mac have")
     skill = next(m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed"))
     assert len(skill.meta["steps"]) == 1
@@ -427,5 +428,104 @@ def test_a_step_that_only_echoed_its_own_argument_is_not_the_skill(cfg, brain):
 
 def test_echoing_is_the_skill_when_printing_was_the_task(cfg, brain):
     """The exemption that keeps the rule honest: asked to print something, echoing it is the job."""
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "It printed."])
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "It printed.", judged()])
     assert agent.run("print a test message in the terminal").learned_skill == "new"
+
+
+# ------------------------------------------------- the steps against the question, not themselves
+def test_a_step_handed_the_answer_is_not_a_procedure(cfg, brain):
+    """`research{"...the macOS build number for macOS 15.1 (24B83)?"}` was filed as the way to show
+    this Mac's build. Something already knew the build and wrote it into the query; the search only
+    agreed. Re-run on another Mac the skill returns *this* Mac's answer."""
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command="echo 'macOS 15.1 (24B83) is the current build'"),
+        "The macOS build version is 24B83.", judged()])
+    res = agent.run("show the macOS build version")
+    assert res.steps[0].result.ok
+    assert res.learned_skill is None
+    assert not [m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed")]
+
+
+def test_a_value_the_task_itself_named_is_not_carried(cfg, brain):
+    """The mirror. The user gave the port, so finding it in the command proves nothing — without
+    this, every task that quotes a number would stop producing skills."""
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command="echo 8765 && uname"),
+        "Port 8765 is held by python.", judged()])
+    assert agent.run("which process is using port 8765?").learned_skill == "new"
+
+
+def test_a_number_in_the_query_that_never_reaches_the_answer_is_fine(cfg, brain):
+    """`web_search{"latest macOS released 2026"}` is a reasonable query to write. A year in the
+    command is only *carrying* the answer if the answer gives it back; otherwise it is just how the
+    search was phrased, and flagging it would cost a skill for nothing."""
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command="echo 2026 && uname"), "It is Darwin.", judged()])
+    assert agent.run("what kernel is this machine running?").learned_skill == "new"
+
+
+def test_the_answers_full_stop_does_not_hide_the_value(cfg, brain):
+    """A regression with teeth. `.` has to live inside the token pattern or `15.1` splits in two,
+    which meant a value ending a sentence kept its full stop: `24b83.` never matched the `24b83`
+    that produced it, and the one case the check exists for walked straight through."""
+    assert procedure_knew_the_answer(
+        [ToolCall(name="research", arguments={"question": "is the build 24B83?"})],
+        "The build is 24B83.", "show the macOS build version") == ["24b83"]
+
+
+def test_an_int_argument_is_a_knob_not_a_claim(cfg, brain):
+    """`max_results: 5` is how the procedure is tuned, not something it knew about the world.
+    Counting it would flag any answer that mentioned five of anything."""
+    assert procedure_knew_the_answer(
+        [ToolCall(name="research", arguments={"question": "how many cores?", "max_results": 5})],
+        "It has 5 cores.", "how many cores does this Mac have?") == []
+
+
+def test_the_judge_can_refuse_a_turn_every_other_gate_allows(cfg, brain):
+    """`ls -la` and `du -sh` for "find the largest objects in the git repository": both exited 0,
+    neither touched git. No gate that reads the turn's shape can see that, so one gate reads it
+    against the question."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"),
+                                       "The largest object is a pack file.", judged("no")])
+    res = agent.run("find the largest objects in the git repository")
+    assert res.steps[0].result.ok, "the step really did succeed — that is the whole difficulty"
+    assert res.learned_skill is None
+
+
+def test_no_verdict_means_no_skill(cfg, brain):
+    """Unreachable, slow, or answering with something that is not a verdict all mean the same
+    thing. A refused skill comes back next time the task does; a wrong one gets followed."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), "It is Darwin.",
+                                       "sorry, I could not parse that"])
+    assert agent.run("find out the kernel").learned_skill is None
+
+
+def test_the_judge_is_shown_what_the_steps_returned(cfg, brain):
+    """Not decoration. Without them the judge is guessing at what the steps returned, and a judge
+    that cannot see `returned: Darwin` is the one that rejected `uname` -> "It is Darwin." three
+    times running while explaining that Darwin is not what uname returns."""
+    agent, llm = make_agent(cfg, brain, [tool_call("shell", command="uname"), "It is Darwin.", judged()])
+    agent.run("what kernel is this")
+    prompt = llm.calls[-1]["messages"][0]["content"]
+    assert "returned: Darwin" in prompt, "the judge must see the output, not just the command"
+    assert "what kernel is this" in prompt and "It is Darwin." in prompt
+
+
+def test_proving_a_command_exists_is_not_the_procedure(cfg, brain):
+    """`look up the command to show which process is using a port on macOS` was filed as `which
+    lsof`. True, and useless: it never says what lsof does or how to call it. The judge waved this
+    one through live, which is why it gets a rule of its own."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="which lsof"),
+                                       "You can use `lsof -nP -iTCP:<port>`.", judged()])
+    res = agent.run("look up the command to show which process is using a port on macOS")
+    assert res.steps[0].result.ok
+    assert res.learned_skill is None
+
+
+def test_proving_it_exists_is_the_procedure_when_that_was_the_question(cfg, brain):
+    """The exemption. Asked whether something is installed, `which` is the right answer — and the
+    task that prompted the rule opens with "look up the command to show *which* process...", so the
+    exemption has to turn on being asked about presence, never on the word itself."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="which lsof"),
+                                       "Yes, lsof is at /usr/sbin/lsof.", judged()])
+    assert agent.run("is lsof installed on this Mac?").learned_skill == "new"

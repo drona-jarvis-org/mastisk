@@ -80,6 +80,17 @@ def tool_call(name: str, **args) -> LLMResponse:
     return LLMResponse(content="", tool_calls=[ToolCall(name=name, arguments=args)])
 
 
+def judged(verdict: str = "yes") -> dict[str, str]:
+    """The skill judge's verdict, as the last scripted reply of a turn that ran tools.
+
+    Every turn whose steps reach the filing gates ends with one call asking the model whether those
+    steps are how you do that task, so a script that files a skill has to say what it said.
+    Spelling it out in each test is the point: the verdict is a gate, and a gate nobody can see in
+    the test that depends on it is a gate that quietly stops working.
+    """
+    return {"verdict": verdict, "reason": "test"}
+
+
 @pytest.fixture
 def cfg(tmp_path: Path) -> Config:
     c = Config(home=tmp_path / "mastisk")

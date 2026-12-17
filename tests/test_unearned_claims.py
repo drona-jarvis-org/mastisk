@@ -10,7 +10,7 @@ pushed back before it reaches the user, and it never reaches memory if it does.
 from __future__ import annotations
 
 import pytest
-from conftest import FakeLLM, tool_call
+from conftest import FakeLLM, judged, tool_call
 
 from mastisk.agent import Agent
 from mastisk.agent.loop import claims_completed_action
@@ -55,6 +55,7 @@ def test_an_unearned_claim_is_pushed_back_and_the_action_then_runs(cfg, brain):
         "I've opened Google Chrome for you.",                       # the lie
         tool_call("open", target="Google Chrome", is_app=True),     # after the pushback
         "I've opened Google Chrome for you.",                       # now earned
+        judged(),
     ])
     events: list[str] = []
     agent.on_event = lambda kind, data: events.append(kind)

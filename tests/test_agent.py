@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import pytest
-from conftest import FakeLaya, FakeLLM, tool_call
+from conftest import FakeLaya, FakeLLM, judged, tool_call
 
 from mastisk.agent import Agent
 from mastisk.agent.decision import Decider
@@ -21,14 +21,14 @@ def make_agent(cfg, brain, script, confirm=None, laya=None, native=True):
 
 
 def test_tool_loop_runs_command_and_learns(cfg, brain):
-    agent, llm = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "It printed mastisk-ok."])
+    agent, llm = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "It printed mastisk-ok.", judged()])
     res = agent.run("print a test message in the terminal")
     assert res.steps[0].result.ok and "mastisk-ok" in res.steps[0].result.output
     assert res.answer == "It printed mastisk-ok."
     assert any(m.kind == Kind.EPISODIC for m in brain.memories())
     assert res.learned_skill == "new"
     # Same task again: the skill is offered as a hint and rehearsed.
-    agent2, llm2 = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "done"])
+    agent2, llm2 = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "done", judged()])
     res2 = agent2.run("print a test message in the terminal")
     assert res2.skills and res2.learned_skill == "rehearsed"
     assert "Skills that solved similar tasks" in llm2.calls[0]["messages"][0]["content"]

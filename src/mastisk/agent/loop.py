@@ -13,7 +13,7 @@ from typing import Any
 from mastisk.agent import prompts
 from mastisk.agent.decision import Decider, Decision
 from mastisk.agent.router import ToolRouter
-from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, skill_hints
+from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, make_judge, skill_hints
 from mastisk.config import Config
 from mastisk.llm.base import LLM, LLMError, LLMResponse, ToolCall, ToolsUnsupportedError, extract_json
 from mastisk.log import get_logger
@@ -476,7 +476,8 @@ class Agent:
             if result.steps and not declined:
                 learned = learn_skill(self.brain, user_msg, [s.call for s in result.steps],
                                       [s.result.ok for s in result.steps],
-                                      [s.result.output for s in result.steps], result.answer)
+                                      [s.result.output for s in result.steps], result.answer,
+                                      judge=make_judge(self.llm, self.cfg))
                 if learned:
                     result.learned_skill = learned[1]
             # Every genuine failure is worth keeping: a refusal is the user's call, not the world's answer.
