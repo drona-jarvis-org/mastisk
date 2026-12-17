@@ -17,6 +17,7 @@ learned as a skill at full importance, and `mastisk sleep` reconciles the two.
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from mastisk.log import get_logger
@@ -42,16 +43,26 @@ Search results:
 {results}"""
 
 
-def _search(question: str, ctx: ToolContext, n: int) -> str:
+def _search(question: str, ctx: ToolContext, n: int, attempts: int = 2) -> str:
+    """Search, retrying once. DuckDuckGo rate-limits intermittently and an empty result is
+    indistinguishable from "nothing exists" — asked for the git command to list the largest blobs,
+    the first call came back empty and the second, seconds later, returned the right Stack Overflow
+    page. Reporting that first miss as fact is what sent the model off inventing a command."""
     try:
         from ddgs import DDGS
     except ImportError:  # pragma: no cover - optional dependency
         return ""
-    try:
-        results = DDGS(timeout=int(ctx.cfg.web.timeout_s)).text(question, max_results=n) or []
-    except Exception as e:  # noqa: BLE001
-        log.warning("research search failed: %s", e)
-        return ""
+    results: list[dict[str, Any]] = []
+    for attempt in range(attempts):
+        try:
+            results = DDGS(timeout=int(ctx.cfg.web.timeout_s)).text(question, max_results=n) or []
+        except Exception as e:  # noqa: BLE001
+            log.warning("research search failed (attempt %d): %s", attempt + 1, e)
+            results = []
+        if results:
+            break
+        if attempt + 1 < attempts:
+            time.sleep(1.5)  # a rate limit clears in about a second; a real blank does not
     lines = []
     for r in results:
         url = r.get("href") or r.get("url") or ""
@@ -103,6 +114,7 @@ RESEARCH = Tool(
     handler=_research,
     risk=Risk.NETWORK,
     taints=True,
+    always_available=True,  # the escape hatch for "I do not know how" must always be reachable
     examples=["how do I do this on a mac", "i don't know how to", "figure out how to", "look up how to",
               "learn how to", "find out the command for"],
     describe=lambda a: f"research on the web: {a.get('question', '')}",

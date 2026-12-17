@@ -24,8 +24,12 @@ _KEYWORD_RULES: list[tuple[re.Pattern[str], list[str]]] = [
     (re.compile(r"\b(do you (remember|know)|last time|did i (tell|say)|you (said|told))\b", re.I), ["recall"]),
     (re.compile(r"\b(volume|dark mode|music|spotify|song|calendar|reminder|mail|finder window|frontmost)\b", re.I), ["applescript"]),
     (re.compile(r"\b(open|launch|start)\b", re.I), ["open"]),
-    (re.compile(r"\b(how (do|can) i|how to|teach yourself|learn how|figure out how|look up how|"
-                r"don'?t know how|work out how)\b", re.I), ["research"]),
+    # Every branch used to require the literal word "how", so "look it up" and "I don't know the
+    # command" both missed, and the model answered from the nearest half-matching memory instead.
+    (re.compile(r"\b(how (do|can) i|how to|teach yourself|learn (how|it)|work out how|"
+                r"figure (out how|it out)|look (it|this|that) up|look up how|"
+                r"don'?t know (how|the|what)|research (it|how)|find out (how|the command|what))\b",
+                re.I), ["research"]),
     (re.compile(r"\b(clipboard|copied|paste)\b", re.I), ["clipboard_get", "clipboard_set"]),
     (re.compile(r"\b(notify|notification|alert me)\b", re.I), ["notify"]),
     (re.compile(r"\b(battery|disk space|storage|ram|memory usage|cpu|ip address|wi-?fi|macos version)\b", re.I), ["system_info"]),

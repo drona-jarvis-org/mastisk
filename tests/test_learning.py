@@ -212,3 +212,52 @@ def test_a_misrouted_call_is_learned_as_a_lesson(cfg, brain):
     lesson = next(m for m in brain.memories() if m.meta.get("failed"))
     assert lesson.meta["tool"] == "applescript"
     assert "FAILED" in format_skills(skill_hints(brain, "open chrome", min_similarity=0.2))
+
+
+# ------------------------------------------------------------------------- flaky search
+def test_an_empty_search_is_retried_before_being_believed(ctx, monkeypatch):
+    """DuckDuckGo rate-limits intermittently: the same query came back empty, then worked seconds later.
+
+    Believing the first miss is what sent the model off inventing a git flag that does not exist.
+    """
+    import mastisk.tools.learning as learning
+
+    calls: list[str] = []
+
+    class FlakyDDGS:
+        def __init__(self, timeout=None):
+            pass
+
+        def text(self, query, max_results=None):
+            calls.append(query)
+            if len(calls) == 1:
+                return []  # rate-limited
+            return [{"title": "How to find the largest blobs", "href": "https://example.com",
+                     "body": "use git rev-list --objects --all with cat-file --batch-check"}]
+
+    monkeypatch.setattr(learning, "time", type("T", (), {"sleep": staticmethod(lambda s: None)}))
+    monkeypatch.setitem(__import__("sys").modules, "ddgs", type("M", (), {"DDGS": FlakyDDGS}))
+
+    out = learning._search("git largest blobs", ctx, 3)
+    assert len(calls) == 2, "the first empty result must not be taken as fact"
+    assert "rev-list" in out
+
+
+def test_a_genuinely_empty_web_is_still_reported_as_empty(ctx, monkeypatch):
+    import mastisk.tools.learning as learning
+
+    calls: list[str] = []
+
+    class EmptyDDGS:
+        def __init__(self, timeout=None):
+            pass
+
+        def text(self, query, max_results=None):
+            calls.append(query)
+            return []
+
+    monkeypatch.setattr(learning, "time", type("T", (), {"sleep": staticmethod(lambda s: None)}))
+    monkeypatch.setitem(__import__("sys").modules, "ddgs", type("M", (), {"DDGS": EmptyDDGS}))
+
+    assert learning._search("nothing at all", ctx, 3) == ""
+    assert len(calls) == 2, "retried once, then believed"
