@@ -153,7 +153,8 @@ def test_an_unverified_web_answer_is_outranked_by_a_skill_that_worked(cfg, brain
     RESEARCH.handler({"question": "open an app from the terminal on macOS"}, ctx)
     web = next(m for m in ctx.brain.memories() if "unverified" in m.tags)
 
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo opened"), "Opened it."])
+    # Not `echo opened`: a step whose output is its own argument is no longer filed as a skill.
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), "Opened it."])
     agent.run("open an app from the terminal on macOS")
     skill = next(m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed"))
     assert skill.importance > web.importance
@@ -358,3 +359,73 @@ def test_a_fenced_command_the_sources_support_is_left_alone():
     assert unsupported_claims(
         "```bash\nsudo softwareupdate -i -a\n```",
         "Run softwareupdate -i -a to install all available updates from the terminal.") == []
+
+
+# ------------------------------------------------- a skill is the task succeeding, not the tool exiting 0
+@pytest.mark.parametrize("answer", [
+    "I must say plainly that I do not know what this command does.",
+    "I couldn't find any information about it online.",
+    "I was unable to determine the version.",
+    "I'm unable to open that application.",
+    "No results were found for that query.",
+    "(no answer)",
+])
+def test_an_answer_that_admits_failure_is_not_a_skill(cfg, brain, answer):
+    """Every step exited 0 and the task still did not get done. Filing that teaches the way to
+    fail at it."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), answer])
+    res = agent.run("find out the thing")
+    assert res.steps[0].result.ok
+    assert res.learned_skill is None
+    assert not [m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed")]
+
+
+@pytest.mark.parametrize("answer", [
+    "I don't recommend using sudo for this.",
+    "You can't use that flag with this subcommand.",
+    "I ran it and the answer is 24B83.",
+])
+def test_an_ordinary_answer_still_files_the_skill(cfg, brain, answer):
+    """The other half. These merely contain a negation; the task was done."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="uname"), answer])
+    assert agent.run("find out the thing").learned_skill == "new"
+
+
+def test_asking_the_user_is_never_a_step_in_a_skill(cfg, brain):
+    """Asking is the absence of a procedure. `what is the hugging face url? ask me if you dont
+    know` was filed as web_search then ask_user, learned from a turn nobody answered."""
+    llm = FakeLLM([tool_call("shell", command="uname"),
+                   tool_call("ask_user", question="which one?"),
+                   "It is Darwin."])
+    agent = Agent(cfg, brain, llm, build_registry(include_web=False, include_mac=False),
+                  confirm=lambda *a: True, ask=lambda q, r="": "the kernel one")
+    res = agent.run("what is the kernel")
+    skill = next(m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed"))
+    assert [s["tool"] for s in skill.meta["steps"]] == ["shell"], "the asking must not be the lesson"
+    assert res.learned_skill == "new"
+
+
+def test_the_same_call_twice_running_is_one_step(cfg, brain):
+    """`system_info{"topic": "cpu"}` was recorded twice in a row. The model stutters; the skill
+    should not teach the stutter."""
+    agent, _ = make_agent(cfg, brain, [tool_call("system_info", topic="cpu"),
+                                       tool_call("system_info", topic="cpu"),
+                                       "It is an M3."])
+    agent.run("what chip does this Mac have")
+    skill = next(m for m in brain.memories() if m.kind == Kind.PROCEDURAL and not m.meta.get("failed"))
+    assert len(skill.meta["steps"]) == 1
+
+
+def test_a_step_that_only_echoed_its_own_argument_is_not_the_skill(cfg, brain):
+    """`What is 2 plus 2?` was filed as `echo "2 + 2"` — exit 0, nothing computed, the answer
+    supplied by the model."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command='echo "2 + 2"'), "2 plus 2 is 4."])
+    res = agent.run("What is 2 plus 2?")
+    assert res.steps[0].result.ok
+    assert res.learned_skill is None
+
+
+def test_echoing_is_the_skill_when_printing_was_the_task(cfg, brain):
+    """The exemption that keeps the rule honest: asked to print something, echoing it is the job."""
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo mastisk-ok"), "It printed."])
+    assert agent.run("print a test message in the terminal").learned_skill == "new"

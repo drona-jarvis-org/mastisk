@@ -475,7 +475,8 @@ class Agent:
             declined = any(s.result.meta.get("decision") in {"declined", "deny"} for s in result.steps)
             if result.steps and not declined:
                 learned = learn_skill(self.brain, user_msg, [s.call for s in result.steps],
-                                      [s.result.ok for s in result.steps])
+                                      [s.result.ok for s in result.steps],
+                                      [s.result.output for s in result.steps], result.answer)
                 if learned:
                     result.learned_skill = learned[1]
             # Every genuine failure is worth keeping: a refusal is the user's call, not the world's answer.
