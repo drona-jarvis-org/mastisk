@@ -1,0 +1,303 @@
+"""The agent loop: perceive (recall) -> decide (route + LLM) -> act (guarded tools) -> learn (episode + skill)."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from mastisk.agent import prompts
+from mastisk.agent.decision import Decider, Decision
+from mastisk.agent.router import ToolRouter
+from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, skill_hints
+from mastisk.config import Config
+from mastisk.llm.base import LLM, LLMError, LLMResponse, ToolCall, ToolsUnsupportedError, extract_json
+from mastisk.log import get_logger
+from mastisk.memory import Brain, Kind, Recall
+from mastisk.tools.base import AskFn, ConfirmFn, ToolContext, ToolRegistry, ToolResult, no_one_to_ask
+
+log = get_logger("agent")
+
+
+# Saying it is done is not doing it. Asked to "open chrome, activate it and search jira in that", the 2B
+# model called no tool at all and replied "I've opened Google Chrome, activated it, and navigated to the
+# Jira website for you" — then the episode writer stored that sentence, so the next identical request
+# recalled the fabricated outcome and repeated it. A lie, once remembered, teaches itself.
+_ACTION_VERBS = (r"opened|launched|started|activated|closed|quit|created|wrote|written|saved|sent|emailed|"
+                 r"executed|searched|navigated|updated|installed|deleted|removed|moved|copied|renamed|"
+                 r"downloaded|enabled|disabled|turned|typed|clicked|pressed|ran(?!\s+into)")
+_CLAIMS_DONE = re.compile(
+    rf"\bi(?:'ve|\s+have|\s+just)?\s+(?:just\s+|gone\s+ahead\s+and\s+)?(?:{_ACTION_VERBS})\b"
+    rf"|\bsuccessfully\s+(?:{_ACTION_VERBS})\b"
+    rf"|\b(?:that'?s|it'?s|all)\s+done\b"
+    rf"|\A\s*(?:done|all set|finished)[.!]*\s*\Z",
+    re.I)
+
+_NO_TOOL_NUDGE = (
+    "You called no tool, so nothing has actually happened yet — do not tell the user you did it.\n"
+    "Do one of these, now:\n"
+    "1. Call the tool that performs it.\n"
+    "2. If you do not know how, call `research` to look it up — what it finds is saved for next time.\n"
+    "3. If your tools genuinely cannot do it, say plainly which part you cannot do and why. "
+    "Never describe an action you have not performed."
+)
+
+
+def claims_completed_action(answer: str) -> bool:
+    """True if the text asserts that something was done — a claim only a tool call can earn."""
+    return bool(_CLAIMS_DONE.search(answer))
+
+EventFn = Callable[[str, dict[str, Any]], None]
+_SMALL_TALK = re.compile(r"^\s*(hi|hello|hey|thanks|thank you|ok|okay|cool|bye|good (morning|night))\W*$", re.I)
+
+
+@dataclass
+class Step:
+    call: ToolCall
+    result: ToolResult
+
+
+@dataclass
+class AgentResult:
+    answer: str
+    steps: list[Step] = field(default_factory=list)
+    memories: list[Recall] = field(default_factory=list)
+    skills: list[Recall] = field(default_factory=list)
+    tools_offered: list[str] = field(default_factory=list)
+    recall_tier: str = "empty"
+    elapsed_s: float = 0.0
+    learned_skill: str | None = None
+    lessons: list[str] = field(default_factory=list)  # tools that failed here and are now remembered as such
+    decision: Decision | None = None
+    model_used: str = ""
+
+
+def deny_all(tool: str, description: str, verdict: Any) -> bool:
+    return False
+
+
+class Agent:
+    def __init__(
+        self,
+        cfg: Config,
+        brain: Brain,
+        llm: LLM,
+        registry: ToolRegistry,
+        confirm: ConfirmFn = deny_all,
+        ask: AskFn = no_one_to_ask,
+        on_event: EventFn | None = None,
+        session_id: str | None = None,
+    ):
+        self.cfg = cfg
+        self.brain = brain
+        self.llm = llm
+        self.registry = registry
+        self.router = ToolRouter(registry, brain.embedder, cfg.agent.max_tools_exposed,
+                                 cfg.decision.router_confident_similarity, cfg.decision.router_confident_margin)
+        self.decider = Decider(cfg, registry)
+        self.on_event = on_event or (lambda kind, data: None)
+        self.session_id = session_id or uuid.uuid4().hex[:12]
+        self.ctx = ToolContext(cfg=cfg, brain=brain, session_id=self.session_id, confirm=confirm,
+                               llm=llm, ask=ask)
+        self.history: list[dict[str, Any]] = []
+        mode = cfg.llm.tool_mode
+        self.tool_mode = "native" if mode in {"auto", "native"} else "json"
+        self.profile = brain.store.kv_get("machine_profile", "") or ""
+
+    # ------------------------------------------------------------------ public
+    def run(self, user_msg: str) -> AgentResult:
+        t0 = time.perf_counter()
+        self.ctx.tainted = False  # taint is per task
+        self.ctx.asked.clear()  # and so is "what have I already asked you?"
+        mem_res = self.brain.recall(user_msg, k=self.cfg.agent.memories_in_context,
+                                    kinds=[Kind.EPISODIC, Kind.SEMANTIC, Kind.CORE])
+        skills = skill_hints(self.brain, user_msg, self.cfg.agent.skill_hint_similarity)
+        route = self.router.route(user_msg)
+        self.on_event("recall", {"tier": mem_res.tier, "ms": mem_res.elapsed_ms, "count": len(mem_res.items),
+                                 "skills": len(skills)})
+        decision = self.decider.decide(user_msg, route)
+        self.on_event("decide", {"source": decision.source, "intent": decision.intent,
+                                 "complexity": decision.complexity, "fast": decision.fast_answer,
+                                 "tools": decision.tools, "signals": decision.signals})
+
+        system = prompts.system_prompt(self.profile, mem_res.items, skills)
+        tools = [t for t in (self.registry.get(n) for n in decision.tools) if t is not None]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        messages += self.history[-2 * self.cfg.agent.history_turns:]
+        messages.append({"role": "user", "content": user_msg})
+
+        steps: list[Step] = []
+        answer = ""
+        model_used = self.cfg.llm.model
+        if decision.fast_answer:
+            try:
+                answer = self.llm.chat(messages, model=self.cfg.llm.fast_model,
+                                       keep_alive=self.cfg.llm.fast_keep_alive).content.strip()
+                model_used = self.cfg.llm.fast_model
+            except LLMError as e:
+                log.info("fast model failed (%s); falling back to main model", e)
+        # Laya's own read of the request: did the user ask for something to *happen*?
+        action_expected = (decision.intent != "chat"
+                           or float(decision.signals.get("needs_action") or 0.0) >= 0.5
+                           or bool(route.keyword_hits))
+        if answer and action_expected and claims_completed_action(answer):
+            log.info("fast answer claimed an action with no tool call; re-running with tools")
+            self.on_event("unearned_claim", {"answer": answer[:200], "stage": "fast"})
+            answer = ""  # fall through to the tool loop rather than ship the claim
+
+        nudged = False
+        seen: dict[str, int] = {}
+        for _ in range(0 if answer else self.cfg.agent.max_steps):
+            try:
+                resp = self._decide(messages, tools)
+            except LLMError as e:
+                answer = f"I couldn't reach the local model: {e}"
+                break
+            if not resp.tool_calls:
+                answer = resp.content.strip()
+                if answer and action_expected and not steps and not nudged \
+                        and claims_completed_action(answer):
+                    # Pushed back exactly once: a second refusal is taken as a real answer, so a false
+                    # positive costs one round trip and never loops.
+                    nudged = True
+                    self.on_event("unearned_claim", {"answer": answer[:200], "stage": "loop"})
+                    messages.append(self._assistant_msg(resp))
+                    messages.append({"role": "user", "content": _NO_TOOL_NUDGE})
+                    answer = ""
+                    continue
+                if answer:
+                    break
+                messages.append({"role": "user", "content": "Please give your final answer now."})
+                continue
+            messages.append(self._assistant_msg(resp))
+            for call in resp.tool_calls:
+                key = f"{call.name}:{json.dumps(call.arguments, sort_keys=True)}"
+                seen[key] = seen.get(key, 0) + 1
+                if seen[key] > 2:
+                    result = ToolResult(False, "You already ran exactly this twice. Use the results you have.")
+                else:
+                    self.on_event("tool_start", {"name": call.name, "args": call.arguments})
+                    result = self.registry.execute(call, self.ctx)
+                    self.on_event("tool_end", {"name": call.name, "ok": result.ok, "output": result.output,
+                                               "decision": result.meta.get("decision")})
+                steps.append(Step(call, result))
+                messages.append(self._tool_msg(call, result))
+        else:
+            if not answer:
+                answer = self._final_without_tools(messages)
+
+        if not answer:
+            answer = "(no answer)"
+        result = AgentResult(answer=answer, steps=steps, memories=mem_res.items, skills=skills,
+                             tools_offered=decision.tools, recall_tier=mem_res.tier, decision=decision,
+                             model_used=model_used)
+        self._learn(user_msg, result)
+        self.brain.unload_idle_models()
+        self.decider.maybe_unload()
+        self.history += [{"role": "user", "content": user_msg}, {"role": "assistant", "content": answer}]
+        result.elapsed_s = time.perf_counter() - t0
+        self.on_event("answer", {"text": answer, "elapsed_s": result.elapsed_s})
+        return result
+
+    def reset(self) -> None:
+        self.history.clear()
+
+    # ------------------------------------------------------------------ deciding
+    def _decide(self, messages: list[dict[str, Any]], tools: list[Any]) -> LLMResponse:
+        if self.tool_mode == "native":
+            try:
+                return self.llm.chat(messages, tools=[t.spec() for t in tools])
+            except ToolsUnsupportedError:
+                log.warning("model %s has no native tool calling; switching to JSON protocol", self.llm.model)
+                self.tool_mode = "json"
+        return self._decide_json(messages, tools)
+
+    def _decide_json(self, messages: list[dict[str, Any]], tools: list[Any]) -> LLMResponse:
+        msgs = [dict(m) for m in messages]
+        msgs[0] = {"role": "system", "content": msgs[0]["content"] + prompts.json_protocol_block(tools)}
+        resp = self.llm.chat(self._flatten_for_json(msgs), json_schema=prompts.ACTION_SCHEMA)
+        try:
+            obj = extract_json(resp.content)
+        except ValueError:
+            return LLMResponse(content=resp.content, raw=resp.raw)  # treat as plain answer
+        if isinstance(obj, dict) and obj.get("action") == "tool" and obj.get("tool"):
+            args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+            return LLMResponse(content="", tool_calls=[ToolCall(name=str(obj["tool"]), arguments=args)], raw=resp.raw)
+        if isinstance(obj, dict):
+            return LLMResponse(content=str(obj.get("answer") or ""), raw=resp.raw)
+        return LLMResponse(content=resp.content, raw=resp.raw)
+
+    @staticmethod
+    def _flatten_for_json(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Models without tool templates don't understand role=tool; express everything as plain turns."""
+        out = []
+        for m in messages:
+            if m["role"] == "tool":
+                out.append({"role": "user", "content": f"Result of {m.get('name')}:\n{m['content']}"})
+            elif m["role"] == "assistant" and m.get("tool_calls"):
+                c = m["tool_calls"][0]
+                out.append({"role": "assistant", "content": json.dumps(
+                    {"action": "tool", "tool": c.name, "args": c.arguments})})
+            else:
+                out.append({"role": m["role"], "content": m.get("content", "")})
+        return out
+
+    def _assistant_msg(self, resp: LLMResponse) -> dict[str, Any]:
+        return {"role": "assistant", "content": resp.content, "tool_calls": resp.tool_calls}
+
+    @staticmethod
+    def _tool_msg(call: ToolCall, result: ToolResult) -> dict[str, Any]:
+        status = "ok" if result.ok else "error"
+        return {"role": "tool", "tool_call_id": call.id, "name": call.name,
+                "content": f"[{status}] {result.output}"}
+
+    def _final_without_tools(self, messages: list[dict[str, Any]]) -> str:
+        msgs = self._flatten_for_json(messages) + [{"role": "user", "content":
+                "Step limit reached. Summarize what you found and what is left, without calling tools."}]
+        try:
+            return self.llm.chat(msgs).content.strip()
+        except LLMError as e:
+            return f"Stopped after {self.cfg.agent.max_steps} steps ({e})."
+
+    # ------------------------------------------------------------------ learning
+    def _learn(self, user_msg: str, result: AgentResult) -> None:
+        if _SMALL_TALK.match(user_msg) and not result.steps:
+            return
+        try:
+            actions = "; ".join(
+                f"{s.call.name}({_short_args(s.call)})->{'ok' if s.result.ok else 'failed: ' + s.result.output[:120]}"
+                for s in result.steps
+            ) or "answered directly"
+            # Defence in depth: if a claim still slips past the loop, keep the episode but never the
+            # claim. Storing it would hand the same sentence back as "relevant memory" next time.
+            outcome = result.answer[:400]
+            if not result.steps and claims_completed_action(result.answer):
+                outcome = "(claimed an action but called no tool — nothing was actually done)"
+            episode = f"User asked: {user_msg[:400]}\nActions: {actions[:800]}\nOutcome: {outcome}"
+            self.brain.remember(episode, Kind.EPISODIC, source="agent",
+                                meta={"session": self.session_id, "tools": [s.call.name for s in result.steps]})
+            declined = any(s.result.meta.get("decision") in {"declined", "deny"} for s in result.steps)
+            if result.steps and not declined:
+                learned = learn_skill(self.brain, user_msg, [s.call for s in result.steps],
+                                      [s.result.ok for s in result.steps])
+                if learned:
+                    result.learned_skill = learned[1]
+            # Every genuine failure is worth keeping: a refusal is the user's call, not the world's answer.
+            for step in result.steps:
+                if step.result.ok or step.result.meta.get("decision") in NOT_A_LESSON:
+                    continue
+                lesson = learn_lesson(self.brain, user_msg, step.call, step.result.output)
+                if lesson:
+                    result.lessons.append(step.call.name)
+        except Exception as e:  # noqa: BLE001 — learning must never break answering
+            log.warning("learning failed: %s", e)
+
+
+def _short_args(call: ToolCall) -> str:
+    if call.name == "shell":
+        return str(call.arguments.get("command", ""))[:160]
+    return json.dumps(call.arguments, ensure_ascii=False)[:160]
