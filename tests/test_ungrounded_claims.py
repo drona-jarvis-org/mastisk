@@ -174,3 +174,80 @@ def test_an_episode_alone_never_grounds_however_high_it_scores(cfg, brain):
 
     episode = [_R("User asked: what does uv tool dir do? Actions: answered", Kind.EPISODIC, 9.9)]
     assert not is_grounded(episode, "what does uv tool dir do?", 2.0)
+
+
+# ----------------------------------------------------------- a tool running is not a tool answering
+def _step(name, args, ok, output):
+    from mastisk.agent.loop import Step
+    from mastisk.llm.base import ToolCall
+    from mastisk.tools.base import ToolResult
+
+    return Step(ToolCall(name=name, arguments=args), ToolResult(ok, output))
+
+
+def test_a_result_about_the_question_is_evidence():
+    from mastisk.agent.loop import produced_evidence
+
+    steps = [_step("shell", {"command": "uv tool dir --help"}, True,
+                   "exit_code=0\nShow the path to the uv tools directory")]
+    assert produced_evidence(steps, "what does the command 'uv tool dir' do?")
+
+
+def test_a_result_about_nothing_in_the_question_is_not_evidence():
+    """The hole this closes. A misdirected `--help` came back with zsh's own usage text, and the
+    guard stood down because a tool had *run* — so the fabrication it was built to catch shipped
+    with a tool call as its alibi."""
+    from mastisk.agent.loop import produced_evidence
+
+    steps = [_step("shell", {"command": "uv tool dir --help"}, True,
+                   "exit_code=0\nusage: zsh [-options] [argument ...]")]
+    assert not produced_evidence(steps, "what does the command 'uv tool dir' do?")
+
+
+def test_the_arguments_are_not_their_own_evidence():
+    """The call echoes the question by construction — scoring the arguments would have let that
+    malformed `--help` vouch for itself."""
+    from mastisk.agent.loop import produced_evidence
+
+    steps = [_step("shell", {"command": "uv tool dir --help"}, True, "exit_code=1\n(no output)")]
+    assert not produced_evidence(steps, "what does the command 'uv tool dir' do?")
+
+
+def test_a_failed_or_silent_tool_is_never_evidence():
+    from mastisk.agent.loop import produced_evidence
+
+    failed = [_step("research", {"question": "uv tool dir"}, False, "No results after three tries.")]
+    silent = [_step("research", {"question": "uv tool dir"}, True, "   ")]
+    assert not produced_evidence(failed, "what does the command 'uv tool dir' do?")
+    assert not produced_evidence(silent, "what does the command 'uv tool dir' do?")
+
+
+def test_an_irrelevant_tool_result_no_longer_excuses_a_guess(cfg, brain):
+    """End to end: it runs something that settles nothing, then invents an answer anyway. The guard
+    must still fire, and the nudge must name the real fault — not that it called no tool, which it
+    plainly did."""
+    agent, llm = make_agent(cfg, brain, [
+        tool_call("shell", command="echo 'usage: zsh [-options] [argument ...]'"),
+        "The uv tool dir command verifies that your Python executable is located in the tools directory.",
+        tool_call("shell", command="echo 'uv tool dir prints the uv tools bin path'"),
+        "It prints the path uv installs tool executables into.",
+    ])
+    res = agent.run("what does the command 'uv tool dir' do?")
+    assert [s.call.name for s in res.steps] == ["shell", "shell"], \
+        "a tool that answered nothing must not stand the guard down"
+    assert "prints the path" in res.answer
+    nudges = [m["content"] for c in llm.calls for m in c["messages"] if m["role"] == "user"]
+    assert any("does not answer the question" in n for n in nudges), \
+        "it was told it called no tool, when the real fault was the tool it called"
+
+
+def test_a_tool_that_did_answer_is_left_alone(cfg, brain):
+    """The other half, and the reason the bar is low: a result that bears on the question ends it.
+    No second round trip, and above all no trip to the web for something already settled here."""
+    agent, llm = make_agent(cfg, brain, [
+        tool_call("shell", command="echo 'uv tool dir shows the tools bin directory'"),
+        "It shows the directory uv installs tools into.",
+    ])
+    res = agent.run("what does the command 'uv tool dir' do?")
+    assert [s.call.name for s in res.steps] == ["shell"]
+    assert "directory" in res.answer

@@ -85,6 +85,13 @@ _UNGROUNDED_NUDGE = (
     "3. Only once both have failed, say plainly that you do not know. That is a complete answer, and "
     "a better one than a confident guess.")
 
+_UNSETTLED_NUDGE = (
+    "You called a tool and what came back does not answer the question — read it again before you "
+    "write another word. Do not describe a result you did not get.\n"
+    "Either run the thing that would actually settle it (check the subcommand and the spelling — a "
+    "malformed command gives you the shell's usage text, not an answer), or call `research`, or say "
+    "plainly that you do not know. All three are better than dressing up a non-answer.")
+
 _STALE_NUDGE = (
     "You just said your own training may be out of date — so do not answer from it. Call `research` "
     "or `web_search` and answer from what comes back. If there are already search results above, use "
@@ -139,6 +146,35 @@ def is_grounded(items: list[Recall], question: str, threshold: float) -> bool:
         if r.score < threshold or r.memory.kind not in _GROUNDING_KINDS:
             continue
         if terms <= set(re.findall(r"[a-z0-9][\w.-]*", r.memory.content.lower())):
+            return True
+    return False
+
+
+def produced_evidence(steps: list[Step], question: str) -> bool:
+    """True when some tool call actually returned something bearing on what was asked.
+
+    A tool running is not a tool answering. Asked what `uv tool dir` does, it fired a malformed
+    `--help`, got zsh's own usage text back — nothing whatever to do with the question — and the
+    guard stood down anyway, because all it tested was whether `steps` was empty. So the one case
+    the guard exists for, a confident invention, shipped with a tool call as its alibi.
+
+    The bar is deliberately low: the result succeeded, it said something, and that something
+    mentions what was asked about. Demanding that it cover *every* term, the way a memory must,
+    was tried and rejected — `system_info` answers "the newest macOS version" without ever using
+    the word "newest", and failing it there would send a question this Mac can answer straight to
+    the web. That is not a hypothetical: forcing research on a local question is exactly how a
+    fabricated `brew install --cask macOS-15.1` got distilled and saved. A weak guard that leaves
+    correct answers alone beats a strict one that manufactures work for the fabricator.
+    """
+    terms = grounding_terms(question)
+    for s in steps:
+        if not s.result.ok or not s.result.output.strip():
+            continue
+        if not terms:
+            return True
+        # The output, and only the output. The *arguments* echo the question by construction, so
+        # counting them would have scored that malformed `--help` as evidence of itself.
+        if terms & set(re.findall(r"[a-z0-9][\w.-]*", s.result.output.lower())):
             return True
     return False
 
@@ -299,21 +335,26 @@ class Agent:
                     continue
                 if answer and not probed:
                     stale = claims_stale_knowledge(answer)
-                    guessing = (not steps and not grounded
+                    settled = produced_evidence(steps, user_msg)
+                    guessing = (not settled and not grounded
                                 and (asks_about_tech(user_msg) or asserts_tech_fact(answer)))
                     if stale or guessing:
                         # Once only, exactly like the action pushback: a second refusal is taken as a
                         # real answer, so a false positive costs one round trip and never loops.
                         probed = True
+                        why = ("stale" if stale
+                               else "no memory, tool settled nothing" if steps
+                               else "no memory, no tool")
                         self.on_event("ungrounded_claim",
-                                      {"answer": answer[:200], "stage": "loop",
-                                       "why": "stale" if stale else "no memory, no tool"})
+                                      {"answer": answer[:200], "stage": "loop", "why": why})
                         # The guess is deliberately NOT appended. Left in the context it becomes
                         # something to defend: asked what `uv tool dir` does, it researched when
                         # pushed back, read the result, and then repeated its invented answer word
                         # for word. A discarded guess cannot anchor the retry.
-                        messages.append({"role": "user",
-                                         "content": _STALE_NUDGE if stale else _UNGROUNDED_NUDGE})
+                        nudge = (_STALE_NUDGE if stale
+                                 else _UNSETTLED_NUDGE if steps
+                                 else _UNGROUNDED_NUDGE)
+                        messages.append({"role": "user", "content": nudge})
                         answer = ""
                         continue
                 if answer:
