@@ -77,6 +77,10 @@ class DecisionConfig(BaseModel):
     subfolder: str = ""  # "multilingual" for 100+ languages (smaller, faster), "" for English
     device: str = "cpu"
     min_confidence: float = 0.45  # below this the decision is ignored and the router + main model are used
+    # "that's wrong" retracts the last turn's memories, so this is set where the false positives
+    # stopped in measurement, not where the score peaked. Lower it and ordinary questions start
+    # deleting things; raise it and the user has to say it twice.
+    correction_threshold: float = 0.5
     idle_unload_s: float = 900.0
     # Embedding-router thresholds (tool selection, and the fallback when Laya is unavailable).
     router_confident_similarity: float = 0.55

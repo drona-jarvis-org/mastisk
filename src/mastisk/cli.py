@@ -100,8 +100,13 @@ def _event_printer(verbose: bool):
             console.print(Panel(data.get("text", "").strip() or "(nothing)", title="thinking",
                                 border_style="magenta", title_align="left"))
         elif kind == "corrected":
-            console.print(f"[yellow]! you said that was wrong — retracted {data.get('retracted', 0)} "
-                          f"memorie(s) and going back to the tools[/yellow]")
+            how = data.get("how", "")
+            conf = data.get("confidence", 0.0)
+            # Which detector fired is worth a word: a wrongly retracted turn is the one event the
+            # user needs to be able to attribute, and "laya 0.52" says far more than "corrected".
+            seen = f" ({how} {conf:.2f})" if how == "laya" else f" ({how})" if how else ""
+            console.print(f"[yellow]! you said that was wrong{seen} — retracted "
+                          f"{data.get('retracted', 0)} memorie(s) and going back to the tools[/yellow]")
         elif kind == "unearned_claim":
             console.print("[yellow]! claimed an action without calling a tool — pushing back[/yellow]"
                           f"[dim] {data.get('answer', '')[:90]}[/dim]")

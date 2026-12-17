@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mastisk.agent import prompts
-from mastisk.agent.decision import Decider, Decision
+from mastisk.agent.decision import Correction, Decider, Decision
 from mastisk.agent.router import ToolRouter
 from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, make_judge, skill_hints
 from mastisk.config import Config
@@ -123,31 +123,6 @@ _CORRECTED = (
     "cannot find out, when the lookup just told you how, is the same failure in a politer voice.\n"
     "If you genuinely cannot get at it, say so plainly — that is a better answer than the one you just "
     "gave. But say it only after you have tried.")
-
-# "that's wrong", "thats not right", "you made that up". Deliberately narrow: it must name the answer
-# as wrong, so "what is wrong with my disk?" and "I ran the wrong command" do not trip it.
-_SUBJ = r"(?:that|this|it|you|answer|the answer)"
-# `['’]?re` is not decoration. "you're wrong" has no space after "you", so a copula that knows only
-# `'s` and ` are ` leaves the commonest phrasing of the lot unmatched — as it did, until a test said so.
-_COPULA = r"(?:['’]?s|['’]?re|\s+(?:is|are|was|were))?"
-_CORRECTION = re.compile(
-    rf"\b{_SUBJ}{_COPULA}\s+(?:completely\s+|totally\s+|just\s+|all\s+|still\s+)?"
-    r"(?:wrong|incorrect|false|made\s+up|fabricated|rubbish|nonsense|a\s+lie|hallucinat\w*)\b"
-    rf"|\b{_SUBJ}{_COPULA}\s+not\s+(?:right|correct|true|accurate)\b"
-    r"|\b(?:wrong|incorrect|false)\s+answer\b"
-    r"|\byou\s+(?:made\s+(?:that|it|this)\s+up|lied)\b"
-    r"|\bthat\s+(?:is|was)\s+not\s+what\s+i\s+asked\b", re.I)
-
-
-def is_correction(message: str) -> bool:
-    """True when the user is telling us the last answer was wrong.
-
-    Only meaningful with a previous answer to be wrong about, which the caller checks. Without that
-    guard "you are wrong about needing sudo here" — a remark inside a first question — would retract
-    memories belonging to no turn at all.
-    """
-    return bool(_CORRECTION.search(message))
-
 
 # Grounding by score alone is not grounding. Asked what `uv tool dir` does, recall returned two
 # episodes of an earlier `uv python pin` conversation at 2.10 and 2.09 — over the threshold — so the
@@ -314,9 +289,14 @@ class Agent:
         self.ctx.asked.clear()  # and so is "what have I already asked you?"
         # Before recall, not after: the wrong answer was filed as an episode last turn, and left in
         # place it comes straight back as "relevant memory" to be defended on the retry.
-        correcting = bool(self.history) and is_correction(user_msg)
-        if correcting:
-            self._retract_last_turn()
+        # Only meaningful with a previous answer to be wrong about: without that guard "you are
+        # wrong about needing sudo here" — a remark inside a first question — retracts memories
+        # belonging to no turn at all.
+        corr = self.decider.correction(user_msg) if self.history else Correction(False)
+        correcting = corr.yes
+        # Count what went, not what is left: `_retract_last_turn` empties the list, so reading its
+        # length afterwards reported 0 retracted on every correction there has ever been.
+        retracted = self._retract_last_turn() if correcting else 0
         mem_res = self.brain.recall(user_msg, k=self.cfg.agent.memories_in_context,
                                     kinds=[Kind.EPISODIC, Kind.SEMANTIC, Kind.CORE])
         skills = skill_hints(self.brain, user_msg, self.cfg.agent.skill_hint_similarity)
@@ -332,7 +312,8 @@ class Agent:
             decision.fast_answer = False
             if "research" not in decision.tools:
                 decision.tools = [*decision.tools, "research"]
-            self.on_event("corrected", {"retracted": len(self._last_stored)})
+            self.on_event("corrected", {"retracted": retracted,
+                                        "how": corr.source, "confidence": corr.confidence})
         self.on_event("decide", {"source": decision.source, "intent": decision.intent,
                                  "complexity": decision.complexity, "fast": decision.fast_answer,
                                  "tools": decision.tools, "signals": decision.signals})
@@ -533,7 +514,7 @@ class Agent:
             return f"Stopped after {self.cfg.agent.max_steps} steps ({e})."
 
     # ------------------------------------------------------------------ learning
-    def _retract_last_turn(self) -> None:
+    def _retract_last_turn(self) -> int:
         """Take back what the turn the user just contradicted wrote into memory.
 
         Both halves of it. The episode is the louder one — "Outcome: the cycle count is 1,380" is
@@ -545,14 +526,18 @@ class Agent:
         Hard-deleted, not made dormant. The user did not say it had gone stale; they said it was
         never true, and there is nothing in it worth keeping a tombstone for.
         """
+        gone = 0
         for mem_id in self._last_stored:
             try:
                 self.brain.forget(mem_id, hard=True)
+                gone += 1
             except Exception as e:  # noqa: BLE001 — a correction must never fail the turn
                 log.warning("could not retract %s: %s", mem_id[:8], e)
         if self._last_stored:
-            log.info("user said the last answer was wrong; retracted %d memories", len(self._last_stored))
+            log.info("user said the last answer was wrong; retracted %d of %d memories",
+                     gone, len(self._last_stored))
         self._last_stored = []
+        return gone
 
     def _learn(self, user_msg: str, result: AgentResult) -> None:
         if _SMALL_TALK.match(user_msg) and not result.steps:

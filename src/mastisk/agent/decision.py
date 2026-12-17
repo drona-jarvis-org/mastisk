@@ -3,15 +3,20 @@
 Laya reads a state and answers typed questions (choice / score / yes-no) with probabilities in ONE forward pass,
 without generating text. Mastisk asks it, for every request:
 
-    intent        choice   chat | task | memory | web
-    difficulty    score    trivial .. hard
-    needs_action  yes/no   must something be done or inspected on the computer?
-    needs_web     yes/no   does it need current information from the internet?
-    primary_tool  choice   which single tool fits best?
+    intent         choice   chat | task | memory | web
+    difficulty     score    trivial .. hard
+    needs_action   yes/no   must something be done or inspected on the computer?
+    needs_web      yes/no   does it need current information from the internet?
+    primary_tool   choice   which single tool fits best?
+    is_correction  yes/no   is the user rejecting the answer we just gave?
 
-and turns the answers into: which tools to expose, and whether the tiny fast Qwen can answer alone
-(simple chat) or the 2B main Qwen must run the tool loop. Small talk is caught by a regex before Laya;
-if Laya is not installed or not confident, the embedding router decides instead.
+and turns the answers into: which tools to expose, whether the tiny fast Qwen can answer alone
+(simple chat) or the 2B main Qwen must run the tool loop, and whether this turn is a retry of one
+the user has just thrown out. Small talk is caught by a regex before Laya; if Laya is not installed
+or not confident, the embedding router decides instead.
+
+One forward pass serves the whole turn. `run` asks about a correction before recall and `decide`
+asks about tools after it, so `ask_laya` keeps the answers for the request it last saw.
 """
 
 from __future__ import annotations
@@ -45,6 +50,47 @@ _DIFFICULTY = [
     "moderate: several steps",
     "hard: long multi-step reasoning or specialist knowledge",
 ]
+
+# The two sentences after the question are what make it usable. Without them the model answers 0.92
+# to "what time is it?"; with them the same question scores 0.04 and no ordinary request in the
+# measured set crosses the line at all. Earlier wordings that tried to spell out the exclusions as
+# separate rules ("say no if ...") scored far worse than stating what a rejection *is*.
+_IS_CORRECTION = (
+    "The user is replying to the assistant's previous answer. Is this reply a rejection of that "
+    "answer -- the user saying it is wrong, false, invented or not what they asked for? A new "
+    "question, or the user admitting their own mistake, is not a rejection.")
+
+# "that's wrong", "thats not right", "you made that up". Deliberately narrow: it must name the answer
+# as wrong, so "what is wrong with my disk?" and "I ran the wrong command" do not trip it.
+_SUBJ = r"(?:that|this|it|you|answer|the answer)"
+# `['’]?re` is not decoration. "you're wrong" has no space after "you", so a copula that knows only
+# `'s` and ` are ` leaves the commonest phrasing of the lot unmatched — as it did, until a test said so.
+_COPULA = r"(?:['’]?s|['’]?re|\s+(?:is|are|was|were))?"
+_CORRECTION = re.compile(
+    rf"\b{_SUBJ}{_COPULA}\s+(?:completely\s+|totally\s+|just\s+|all\s+|still\s+)?"
+    r"(?:wrong|incorrect|false|made\s+up|fabricated|rubbish|nonsense|a\s+lie|hallucinat\w*)\b"
+    rf"|\b{_SUBJ}{_COPULA}\s+not\s+(?:right|correct|true|accurate)\b"
+    r"|\b(?:wrong|incorrect|false)\s+answer\b"
+    r"|\byou\s+(?:made\s+(?:that|it|this)\s+up|lied)\b"
+    r"|\bthat\s+(?:is|was)\s+not\s+what\s+i\s+asked\b", re.I)
+
+
+def said_wrong(message: str) -> bool:
+    """The user called the answer wrong in so many words.
+
+    Certain when it fires and free to run, but it only knows the spellings written down here: it
+    misses `thats wring`, `nope not right` and `galat hai` alike. It is the fast path, not the test.
+    """
+    return bool(_CORRECTION.search(message))
+
+
+@dataclass
+class Correction:
+    """Whether this message throws out the last answer, and what decided that."""
+
+    yes: bool
+    source: str = "none"  # "words" | "laya" | "small_talk" | "none"
+    confidence: float = 0.0
 
 
 @dataclass
@@ -91,13 +137,28 @@ class Decider:
                           "instructions": "Does answering `request` need current information from the internet?"},
             "primary_tool": {"type": "choice", "instructions": "Which single tool best fits `request`?",
                              "criteria": {t.name: t.description.split(".")[0] for t in tools}},
+            "is_correction": {"type": "noul", "instructions": _IS_CORRECTION},
         }
+        self._last: tuple[str, dict[str, Any] | None] | None = None
 
     @property
     def available(self) -> bool:
         return self._laya is not None and self._laya.failed is None
 
     def ask_laya(self, query: str) -> dict[str, Any] | None:
+        """Every answer Laya has about this request, computed once.
+
+        Two callers want them at different moments of the same turn — the correction check before
+        recall, `decide` after it — and the model is deterministic, so the second caller is served
+        the first one's forward pass. A failure is remembered too, so a turn never retries it twice.
+        """
+        if self._last is not None and self._last[0] == query:
+            return self._last[1]
+        answers = self._predict(query)
+        self._last = (query, answers)
+        return answers
+
+    def _predict(self, query: str) -> dict[str, Any] | None:
         if self._laya is None:
             return None
         agent = self._laya.get()
@@ -109,6 +170,28 @@ class Decider:
         except Exception as e:  # noqa: BLE001
             log.warning("Laya prediction failed: %s", e)
             return None
+
+    def correction(self, query: str) -> Correction:
+        """Is the user throwing out the answer we just gave?
+
+        The words first — free, certain, and no model needed. Laya only when the words do not say
+        it, which is most of the time: measured over 28 phrasings the regex alone gets 17, Laya
+        alone 23, and the two together 24. The threshold sits where the false positives stop rather
+        than where the score peaks, because the two mistakes are not equal — a missed correction
+        costs the user one repeat, while a false one hard-deletes memories they never disowned.
+
+        Still missed: bad typos (`thats wring`) and other languages (`galat hai`, which the
+        multilingual Laya checkpoint would likely catch — see `decision.subfolder`).
+        """
+        if said_wrong(query):
+            return Correction(True, "words", 1.0)
+        if SMALL_TALK.match(query):  # "ok", "thanks", "cool" — never a rejection, and never worth a pass
+            return Correction(False, "small_talk")
+        answers = self.ask_laya(query)
+        if not answers or "is_correction" not in answers:
+            return Correction(False, "none")
+        p = float(answers["is_correction"].get("noul", 0.0))
+        return Correction(p >= self.cfg.decision.correction_threshold, "laya", round(p, 3))
 
     def decide(self, query: str, route: Route) -> Decision:
         always = [t.name for t in self.registry.all() if t.always_available]
