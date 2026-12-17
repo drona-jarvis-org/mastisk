@@ -95,7 +95,65 @@ _STALE_NUDGE = (
 # to its trained belief; retrieval is useless if what it returns loses to the weights.
 _EVIDENCE_FIRST = (
     "Those results came from the web just now. Your training data is older and, on anything that has "
-    "changed since, simply wrong. Answer from the results above, not from memory.")
+    "changed since, simply wrong. Answer from the results above, not from memory — and if they "
+    "contradict what you were about to say, they are right and you are wrong. Keep to what they "
+    "actually say; do not pad the answer out with detail they do not contain.")
+
+
+# Grounding by score alone is not grounding. Asked what `uv tool dir` does, recall returned two
+# episodes of an earlier `uv python pin` conversation at 2.10 and 2.09 — over the threshold — so the
+# guard concluded it knew, and it invented an answer with no tool call. Worse, the mistake compounds:
+# every question researched leaves episodes that later look like grounding for the next question
+# nearby, so the more it learns the more confidently it guesses about neighbouring topics.
+#
+# So a memory grounds an answer only if it is a fact (not the trace of some other question) and it
+# actually mentions what was asked about.
+_GROUNDING_KINDS = (Kind.SEMANTIC, Kind.CORE)
+
+_STOPWORDS = frozenset({
+    "a", "about", "after", "against", "among", "an", "and", "anything", "are", "around", "as",
+    "at", "be", "because", "been", "before", "being", "between", "but", "by", "can", "command",
+    "commands", "could", "did", "do", "does", "doing", "during", "for", "from", "had", "has",
+    "have", "having", "he", "her", "him", "his", "how", "i", "if", "in", "into", "is", "it",
+    "its", "like", "may", "me", "mean", "means", "might", "must", "my", "of", "on", "or", "our",
+    "out", "over", "please", "run", "running", "runs", "shall", "she", "should", "show",
+    "shows", "so", "something", "stuff", "tell", "than", "that", "the", "their", "them", "then",
+    "these", "they", "thing", "things", "this", "those", "through", "to", "under", "us", "use",
+    "used", "using", "was", "we", "were", "what", "when", "where", "which", "who", "whom",
+    "whose", "why", "will", "with", "without", "would", "you", "your",
+})
+
+
+def grounding_terms(question: str) -> set[str]:
+    """The words that say what the question is *about* — what a grounding memory must mention."""
+    words = re.findall(r"[a-z0-9][\w.-]*", question.lower())
+    return {w for w in words if w not in _STOPWORDS and len(w) > 1}
+
+
+def is_grounded(items: list[Recall], question: str, threshold: float) -> bool:
+    """True only if some recalled *fact* clears the bar and covers every term the question is about."""
+    terms = grounding_terms(question)
+    if not terms:
+        return bool(items)  # nothing distinctive was asked; do not second-guess the answer
+    for r in items:
+        if r.score < threshold or r.memory.kind not in _GROUNDING_KINDS:
+            continue
+        if terms <= set(re.findall(r"[a-z0-9][\w.-]*", r.memory.content.lower())):
+            return True
+    return False
+
+
+# Detecting the guess from the answer's wording is whack-a-mole: "The uv python pin command is..."
+# was caught, "The command uv tool dir lists..." was not, and both are the same fabrication. What the
+# *question* is about does not move around like that, so ask that instead.
+_ASKS_TECH = re.compile(
+    r"\b(?:command|flag|option|subcommand|cli|version|release|syntax|argument)\b"
+    r"|\bwhat does\s+[`'\"]", re.I)
+
+
+def asks_about_tech(question: str) -> bool:
+    """True when the question turns on a command, flag or version — where training goes stale."""
+    return bool(_ASKS_TECH.search(question))
 
 
 def claims_stale_knowledge(answer: str) -> bool:
@@ -202,8 +260,7 @@ class Agent:
             except LLMError as e:
                 log.info("fast model failed (%s); falling back to main model", e)
         # Did memory actually have anything, or is the model about to answer from its weights alone?
-        # Unrelated hits land around 1.3-1.5 and a real match at 2.3+, so the line sits between.
-        grounded = any(r.score >= self.cfg.agent.grounding_score for r in mem_res.items)
+        grounded = is_grounded(mem_res.items, user_msg, self.cfg.agent.grounding_score)
         # Laya's own read of the request: did the user ask for something to *happen*?
         action_expected = (decision.intent != "chat"
                            or float(decision.signals.get("needs_action") or 0.0) >= 0.5
@@ -212,7 +269,8 @@ class Agent:
             log.info("fast answer claimed an action with no tool call; re-running with tools")
             self.on_event("unearned_claim", {"answer": answer[:200], "stage": "fast"})
             answer = ""  # fall through to the tool loop rather than ship the claim
-        if answer and (claims_stale_knowledge(answer) or (not grounded and asserts_tech_fact(answer))):
+        if answer and (claims_stale_knowledge(answer)
+                       or (not grounded and (asks_about_tech(user_msg) or asserts_tech_fact(answer)))):
             log.info("fast answer asserted an ungrounded fact; re-running with tools")
             self.on_event("ungrounded_claim", {"answer": answer[:200], "stage": "fast"})
             answer = ""
@@ -241,7 +299,8 @@ class Agent:
                     continue
                 if answer and not probed:
                     stale = claims_stale_knowledge(answer)
-                    guessing = not steps and not grounded and asserts_tech_fact(answer)
+                    guessing = (not steps and not grounded
+                                and (asks_about_tech(user_msg) or asserts_tech_fact(answer)))
                     if stale or guessing:
                         # Once only, exactly like the action pushback: a second refusal is taken as a
                         # real answer, so a false positive costs one round trip and never loops.
@@ -249,7 +308,10 @@ class Agent:
                         self.on_event("ungrounded_claim",
                                       {"answer": answer[:200], "stage": "loop",
                                        "why": "stale" if stale else "no memory, no tool"})
-                        messages.append(self._assistant_msg(resp))
+                        # The guess is deliberately NOT appended. Left in the context it becomes
+                        # something to defend: asked what `uv tool dir` does, it researched when
+                        # pushed back, read the result, and then repeated its invented answer word
+                        # for word. A discarded guess cannot anchor the retry.
                         messages.append({"role": "user",
                                          "content": _STALE_NUDGE if stale else _UNGROUNDED_NUDGE})
                         answer = ""

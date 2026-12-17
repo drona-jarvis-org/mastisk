@@ -138,10 +138,12 @@ class AgentConfig(BaseModel):
     max_tools_exposed: int = 7
     memories_in_context: int = 6
     history_turns: int = 6
-    # Below this, recall found nothing that really answers the question and an assertion about a
-    # command or version is the model guessing from its weights. Unrelated hits score ~1.3-1.5,
-    # a real match 2.3+.
-    grounding_score: float = 2.0
+    # A floor, not the test. Whether a memory grounds an answer is decided by its kind and by whether
+    # it mentions what was asked (see agent.loop.is_grounded); the score only keeps near-noise out.
+    # It must stay low: activation decays, so the memory holding the right answer to "what does
+    # `uv python pin` do" sat at 2.10 when fresh and 1.43 a few hours later, and a 2.0 threshold
+    # made it forget what it had correctly learned.
+    grounding_score: float = 1.2
     skill_hint_similarity: float = 0.78
 
 

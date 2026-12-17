@@ -125,3 +125,52 @@ def test_web_results_are_declared_to_outrank_training(cfg, brain, monkeypatch):
     nudges = [m for c in llm.calls for m in c["messages"]
               if m.get("role") == "user" and "came from the web just now" in str(m.get("content", ""))]
     assert nudges, "the model must be told the results outrank what it remembers"
+
+
+# ------------------------------------------------------- grounding is not similarity
+def test_an_episode_of_another_question_is_not_grounding(cfg, brain):
+    """The failure this guard was supposed to stop, which it caused instead.
+
+    Asked what `uv tool dir` does, recall returned two episodes of an earlier `uv python pin`
+    conversation at 2.10 and 2.09 — over the threshold — so the loop concluded it knew and let a
+    fabricated answer through with no tool call. The mistake compounds: every question researched
+    leaves episodes that later look like grounding for the next question nearby.
+    """
+    brain.remember("User asked: what does the command 'uv python pin' do? Actions: answered",
+                   Kind.EPISODIC, importance=0.9)
+    brain.remember("macOS how-to — `uv python pin` writes a .python-version file",
+                   Kind.SEMANTIC, importance=0.9, tags=["how-to"])
+    agent, _ = make_agent(cfg, brain, [
+        "The uv tool dir command lists all the tools installed in your project directory.",
+        tool_call("research", question="what does uv tool dir do"),
+        "It shows the path to the uv tools directory.",
+    ])
+    res = agent.run("what does the command 'uv tool dir' do?")
+    assert [s.call.name for s in res.steps] == ["research"], "a neighbouring memory is not knowledge"
+    assert "path" in res.answer
+
+
+def test_the_matching_fact_still_grounds_its_own_question(cfg, brain):
+    """The other half: having actually learned something, it must not look it up again."""
+    brain.remember("macOS how-to — `uv python pin` writes a .python-version file",
+                   Kind.SEMANTIC, importance=0.9, tags=["how-to"])
+    agent, _ = make_agent(cfg, brain, [
+        "The uv python pin command writes a .python-version file.",
+    ])
+    res = agent.run("what does the command 'uv python pin' do?")
+    assert res.steps == [], "what it has genuinely learned needs no second lookup"
+
+
+def test_an_episode_alone_never_grounds_however_high_it_scores(cfg, brain):
+    from mastisk.agent.loop import is_grounded
+
+    class _M:
+        def __init__(self, content, kind):
+            self.content, self.kind = content, kind
+
+    class _R:
+        def __init__(self, content, kind, score):
+            self.memory, self.score = _M(content, kind), score
+
+    episode = [_R("User asked: what does uv tool dir do? Actions: answered", Kind.EPISODIC, 9.9)]
+    assert not is_grounded(episode, "what does uv tool dir do?", 2.0)
