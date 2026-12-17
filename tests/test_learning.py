@@ -261,3 +261,100 @@ def test_a_genuinely_empty_web_is_still_reported_as_empty(ctx, monkeypatch):
 
     assert learning._search("nothing at all", ctx, 3) == ""
     assert len(calls) == 2, "retried once, then believed"
+
+
+# ------------------------------------------------- the distiller may only name what its sources name
+@pytest.mark.parametrize("howto, sources", [
+    # The two that actually happened, both saved as how-tos and recalled later as knowledge.
+    ("Run `lsall` to list every installed application.",
+     "To list installed apps use system_profiler SPApplicationsDataType, or ls /Applications."),
+    # Every piece of this is real. The cask is not — it was glued together from two true facts.
+    ("Run `brew install --cask macOS-15.1` to update macOS.",
+     "brew install --cask installs GUI apps. The current macOS release is 15.1."),
+    ("Run `git ls-files --topological-order` to sort files by dependency.",
+     "git ls-files lists the files git is tracking in the current repo."),
+])
+def test_a_command_the_sources_never_mention_is_an_invention(howto, sources):
+    from mastisk.tools.learning import unsupported_claims
+
+    assert unsupported_claims(howto, sources)
+
+
+@pytest.mark.parametrize("howto, sources", [
+    ("Run `uv python pin 3.12` to write a .python-version file.",
+     "uv python pin pins the project by writing .python-version. Example: uv python pin 3.12"),
+    ("Run `ls -la ~/Applications` to list installed apps.",
+     "Use ls -la ~/Applications or system_profiler to list the apps on your Mac."),
+    # Prose in backticks, not a command — four snippets can never vouch for every English word.
+    ("Open `System Settings` and choose General > Software Update.",
+     "Go to Settings, then General, then Software Update."),
+    # A URL splits on "://" when the sources are tokenised; the check must split it the same way.
+    ("Run `open -a Safari https://example.com` to open the page.",
+     "open -a Safari https://example.com opens a URL in Safari on macOS."),
+    # A placeholder is the shape of an answer, not a claim about the world.
+    ("Run `brew install --cask <app-name>` to install an app.",
+     "brew install --cask lets you install GUI apps from the command line."),
+    ("Use `defaults write com.apple.finder AppleShowAllFiles -bool true`, then relaunch Finder.",
+     "defaults write com.apple.finder AppleShowAllFiles -bool true; killall Finder"),
+])
+def test_a_supported_how_to_is_left_alone(howto, sources):
+    """The half that decides whether this survives. A check that fires on correct answers gets
+    turned off within the week, so ordinary words, placeholders and paths must all pass."""
+    from mastisk.tools.learning import unsupported_claims
+
+    assert unsupported_claims(howto, sources) == []
+
+
+def test_an_invented_command_is_challenged_once_then_accepted_if_corrected(ctx, monkeypatch):
+    monkeypatch.setattr("mastisk.tools.learning._search", _results)
+    ctx.llm = FakeLLM(["Run `lsall` to list every app.", "Run `open -a Safari` instead."])
+    res = RESEARCH.handler({"question": "open an app from the terminal on macOS"}, ctx)
+    assert res.ok, "naming the invention usually gets a supported answer on the second pass"
+    assert "open -a Safari" in res.output
+    assert "lsall" not in res.output
+    saved = [m for m in ctx.brain.memories() if "how-to" in m.tags]
+    assert len(saved) == 1 and "lsall" not in saved[0].content
+
+
+def test_an_invention_it_will_not_retract_is_thrown_away(ctx, monkeypatch):
+    """Twice is enough. Nothing is stored, and the fabricated command is never quoted back — a
+    discarded guess cannot be defended, and handing it over is how it reaches the answer anyway."""
+    monkeypatch.setattr("mastisk.tools.learning._search", _results)
+    ctx.llm = FakeLLM(["Run `lsall` to list every app.", "Really, run `lsall`."])
+    res = RESEARCH.handler({"question": "open an app from the terminal on macOS"}, ctx)
+    assert res.ok is False
+    assert "lsall" not in res.output
+    assert not [m for m in ctx.brain.memories() if "how-to" in m.tags]
+
+
+def test_a_supported_answer_still_costs_a_single_distill(ctx, monkeypatch):
+    """No retry when there is nothing to challenge — the common path must not pay for this."""
+    monkeypatch.setattr("mastisk.tools.learning._search", _results)
+    ctx.llm = FakeLLM(["Run `open -a 'Google Chrome'` in Terminal."])
+    assert RESEARCH.handler({"question": "open an app from the terminal on macOS"}, ctx).ok
+    assert len(ctx.llm.calls) == 1
+
+
+@pytest.mark.parametrize("howto, sources", [
+    # The form it actually answers in, told twice not to. A first version read only single
+    # backticks, matched nothing here, and saved `sudo update-capsule --all` as a how-to.
+    ("```bash\nsudo update-capsule --all\n```",
+     "macOS 15.1 is out for all supported Macs. Updates arrive through System Settings."),
+    ("```\nbrew update --cask quiet\n```",
+     "Homebrew Cask lets you install GUI applications on a Mac."),
+    # A flag must appear spelled as a flag. As a word, "all supported Macs" vouched for `--all`.
+    ("Run `softwareupdate --install-all` to apply every update.",
+     "softwareupdate downloads and installs all available updates."),
+])
+def test_an_invention_is_caught_whatever_shape_it_arrives_in(howto, sources):
+    from mastisk.tools.learning import unsupported_claims
+
+    assert unsupported_claims(howto, sources)
+
+
+def test_a_fenced_command_the_sources_support_is_left_alone():
+    from mastisk.tools.learning import unsupported_claims
+
+    assert unsupported_claims(
+        "```bash\nsudo softwareupdate -i -a\n```",
+        "Run softwareupdate -i -a to install all available updates from the terminal.") == []
