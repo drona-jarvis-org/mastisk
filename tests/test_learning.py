@@ -8,7 +8,7 @@ user "I'm unable to open applications" while holding a working `open` tool: it n
 from __future__ import annotations
 
 import pytest
-from conftest import FakeLLM, judged, tool_call
+from conftest import FakeLLM, evidenced, judged, tool_call
 
 from mastisk.agent import Agent
 from mastisk.agent.prompts import format_skills
@@ -62,7 +62,7 @@ def test_a_failed_search_is_not_a_lesson(cfg, brain):
 
 
 def test_a_successful_turn_leaves_no_lesson(cfg, brain):
-    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo fine"), "It printed fine.", judged()])
+    agent, _ = make_agent(cfg, brain, [tool_call("shell", command="echo fine"), "It printed fine.", evidenced(), judged()])
     res = agent.run("print fine")
     assert res.lessons == []
     assert res.learned_skill == "new"
@@ -397,7 +397,7 @@ def test_asking_the_user_is_never_a_step_in_a_skill(cfg, brain):
     know` was filed as web_search then ask_user, learned from a turn nobody answered."""
     llm = FakeLLM([tool_call("shell", command="uname"),
                    tool_call("ask_user", question="which one?"),
-                   "It is Darwin.", judged()])
+                   "It is Darwin.", evidenced(), judged()])
     agent = Agent(cfg, brain, llm, build_registry(include_web=False, include_mac=False),
                   confirm=lambda *a: True, ask=lambda q, r="": "the kernel one")
     res = agent.run("what is the kernel")
@@ -451,7 +451,7 @@ def test_a_value_the_task_itself_named_is_not_carried(cfg, brain):
     this, every task that quotes a number would stop producing skills."""
     agent, _ = make_agent(cfg, brain, [
         tool_call("shell", command="echo 8765 && uname"),
-        "Port 8765 is held by python.", judged()])
+        "Port 8765 is held by python.", evidenced(), judged()])
     assert agent.run("which process is using port 8765?").learned_skill == "new"
 
 
@@ -527,5 +527,5 @@ def test_proving_it_exists_is_the_procedure_when_that_was_the_question(cfg, brai
     task that prompted the rule opens with "look up the command to show *which* process...", so the
     exemption has to turn on being asked about presence, never on the word itself."""
     agent, _ = make_agent(cfg, brain, [tool_call("shell", command="which lsof"),
-                                       "Yes, lsof is at /usr/sbin/lsof.", judged()])
+                                       "Yes, lsof is at /usr/sbin/lsof.", evidenced(), judged()])
     assert agent.run("is lsof installed on this Mac?").learned_skill == "new"

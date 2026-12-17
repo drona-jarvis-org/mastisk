@@ -110,6 +110,13 @@ def _event_printer(verbose: bool):
         elif kind == "unearned_claim":
             console.print("[yellow]! claimed an action without calling a tool — pushing back[/yellow]"
                           f"[dim] {data.get('answer', '')[:90]}[/dim]")
+        elif kind == "evidence_judged" and verbose:
+            # The refusal also prints as `ungrounded_claim` below, which is never quiet; this line
+            # is here so the 3 seconds the check costs are visible even when it agrees.
+            if data.get("held"):
+                console.print("[dim]evidence: the output has what was asked[/dim]")
+            else:
+                console.print("[yellow]evidence: the output does not have what was asked[/yellow]")
         elif kind == "ungrounded_claim":
             console.print(f"[yellow]! answering with nothing to go on ({data.get('why', '?')}) — "
                           f"pushing back[/yellow][dim] {data.get('answer', '')[:90]}[/dim]")

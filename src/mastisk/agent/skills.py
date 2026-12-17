@@ -95,7 +95,7 @@ def gave_up(answer: str) -> bool:
 _ASKED_TO_PRINT = re.compile(r"\b(?:print|echo|say|display|output)\b", re.I)
 
 
-def _body(output: str) -> str:
+def tool_body(output: str) -> str:
     """A tool's output with the shell's `exit_code=` line off.
 
     Every shell result carries it and it says nothing: a step only gets this far once it has already
@@ -117,7 +117,7 @@ def _taught_nothing(call: ToolCall, output: str, task: str) -> bool:
     """
     if call.name != "shell" or _ASKED_TO_PRINT.search(task):
         return False
-    body = _body(output)
+    body = tool_body(output)
     if not body or body == "(no output)":
         return False  # silence is normal and often correct: `open -a Safari` says nothing and works
     return body in str(call.arguments.get("command", ""))
@@ -299,7 +299,7 @@ def judge_did_the_task(llm: LLM, cfg: Config, task: str, steps: list[tuple[ToolC
     Unreachable, slow, or answering with something that is not a verdict all mean no. A refused
     skill comes back the next time the task does; a wrong one is recalled and followed.
     """
-    rendered = "\n".join(f"{i}. {_step_text(c)}\n   returned: {_body(out) or '(no output)'}"[:400]
+    rendered = "\n".join(f"{i}. {_step_text(c)}\n   returned: {tool_body(out) or '(no output)'}"[:400]
                          for i, (c, out) in enumerate(steps, 1))
     prompt = _JUDGE_PROMPT.format(task=task.strip()[:300], steps=rendered, answer=answer.strip()[:400])
     try:

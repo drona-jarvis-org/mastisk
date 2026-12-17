@@ -13,7 +13,7 @@ from typing import Any
 from mastisk.agent import prompts
 from mastisk.agent.decision import Correction, Decider, Decision
 from mastisk.agent.router import ToolRouter
-from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, make_judge, skill_hints
+from mastisk.agent.skills import NOT_A_LESSON, learn_lesson, learn_skill, make_judge, skill_hints, tool_body
 from mastisk.config import Config
 from mastisk.llm.base import LLM, LLMError, LLMResponse, ToolCall, ToolsUnsupportedError, extract_json
 from mastisk.log import get_logger
@@ -182,6 +182,11 @@ def produced_evidence(steps: list[Step], question: str) -> bool:
     the web. That is not a hypothetical: forcing research on a local question is exactly how a
     fabricated `brew install --cask macOS-15.1` got distilled and saved. A weak guard that leaves
     correct answers alone beats a strict one that manufactures work for the fabricator.
+
+    That still holds *of this function*, which is why it is unchanged. It is no longer the whole
+    guard: a yes from here is now confirmed by `evidence_holds`, which is where strictness was
+    bought. Measured over 15 real question/output pairs the pair moves the errors from 2 lies
+    through and 3 answers stopped, to 0 and 5 — the same score, deliberately re-spent.
     """
     terms = grounding_terms(question)
     for s in steps:
@@ -194,6 +199,59 @@ def produced_evidence(steps: list[Step], question: str) -> bool:
         if terms & set(re.findall(r"[a-z0-9][\w.-]*", s.result.output.lower())):
             return True
     return False
+
+
+_EVIDENCE_SCHEMA = {"type": "object",
+                    "properties": {"reason": {"type": "string"}, "verdict": {"enum": ["yes", "no"]}},
+                    "required": ["reason", "verdict"]}
+
+# Measured, not written. Of the shapes tried, this one gets both battery cases right — the two that
+# `produced_evidence` waves through because the word "battery" is in the output while "cycle" is
+# not. The two concrete examples in the last sentence are doing the work; without something that
+# specific the model reads "about the right subject" as good enough, which is the whole failure.
+_EVIDENCE_PROMPT = """A command was run to answer a question, and this is what it printed.
+
+Say "yes" if the question can be answered from this output -- the figure is in there, or follows
+from what is in there by arithmetic or by reading one line out of many.
+Say "no" only when the particular thing asked for is absent. Output about the right general
+subject, without the fact itself, is absent: a battery reading that gives the charge does not give
+the cycle count, and process statistics do not name the chip.
+
+Question: {q}
+Output:
+{o}"""
+
+
+def evidence_holds(llm: LLM, cfg: Config, question: str, steps: list[Step]) -> bool:
+    """Does what the tools printed actually contain what was asked for?
+
+    `produced_evidence` asks whether any word of the question appears in any output, which a lie
+    passes as easily as an answer: asked for a cycle count, `pmset -g batt` prints the word
+    "battery" and nothing else of use, and the invented "1,380 cycles" shipped behind it. This is
+    the confirming step, and it only runs when the cheap one has already said yes — false positives
+    are the dangerous direction, so that is the side worth paying for.
+
+    Fails open. A model that is down or confused must not turn every answer into a pushback: this
+    gate exists to catch a specific kind of invention, not to hold the turn hostage to Ollama.
+    """
+    shown = "\n\n".join(tool_body(s.result.output) for s in steps
+                        if s.result.ok and s.result.output.strip())[:1500]
+    if not shown:
+        return True
+    try:
+        resp = llm.chat([{"role": "user", "content": _EVIDENCE_PROMPT.format(q=question.strip()[:300],
+                                                                             o=shown)}],
+                        json_schema=_EVIDENCE_SCHEMA, model=cfg.llm.model, temperature=0.0,
+                        keep_alive=cfg.llm.keep_alive)
+        data = extract_json(resp.content)
+        verdict = str(data.get("verdict", "")).strip().lower() if isinstance(data, dict) else ""
+    except Exception as e:  # noqa: BLE001
+        log.info("evidence judge gave no verdict (%s); letting the answer stand", e.__class__.__name__)
+        return True
+    if verdict == "no":
+        log.info("evidence judge: the output does not answer %r (%s)", question[:60],
+                 str(data.get("reason", ""))[:120])
+    return verdict != "no"
 
 
 # Detecting the guess from the answer's wording is whack-a-mole: "The uv python pin command is..."
@@ -246,6 +304,8 @@ class AgentResult:
     lessons: list[str] = field(default_factory=list)  # tools that failed here and are now remembered as such
     decision: Decision | None = None
     model_used: str = ""
+    # The evidence judge read the tool output this turn and said the thing asked for was not in it.
+    evidence_refused: bool = False
 
 
 def deny_all(tool: str, description: str, verdict: Any) -> bool:
@@ -354,6 +414,7 @@ class Agent:
 
         nudged = False
         probed = False  # the "you are guessing" pushback, also fired at most once
+        evidence_refused = False
         told_evidence_first = False
         seen: dict[str, int] = {}
         for _ in range(0 if answer else self.cfg.agent.max_steps):
@@ -376,14 +437,31 @@ class Agent:
                     continue
                 if answer and not probed:
                     stale = claims_stale_knowledge(answer)
+                    refuted = False
                     settled = produced_evidence(steps, user_msg)
+                    if settled:
+                        # The cheap gate only screens; it says yes to a lie as readily as to an
+                        # answer. Confirm the yes, which is the costly direction to get wrong, and
+                        # never the no — that already pushes back, and asking twice to agree is
+                        # three seconds spent to change nothing.
+                        settled = evidence_holds(self.llm, self.cfg, user_msg, steps)
+                        refuted = not settled
+                        evidence_refused = evidence_refused or refuted
+                        self.on_event("evidence_judged", {"held": settled})
+                    # `refuted` stands on its own. The topic tests are shape-readers that guess
+                    # whether this was a factual question at all; the judge has just read the
+                    # output and said the fact is not in it. Leaving its refusal subject to their
+                    # agreement threw the first one away — "what is my battery cycle count?" is not
+                    # a technical question as far as a regex is concerned, so the invented 1,380
+                    # shipped with the judge's "no" already in hand.
                     guessing = (not settled and not grounded
-                                and (asks_about_tech(user_msg) or asserts_tech_fact(answer)))
+                                and (refuted or asks_about_tech(user_msg) or asserts_tech_fact(answer)))
                     if stale or guessing:
                         # Once only, exactly like the action pushback: a second refusal is taken as a
                         # real answer, so a false positive costs one round trip and never loops.
                         probed = True
                         why = ("stale" if stale
+                               else "the tool output does not contain it" if refuted
                                else "no memory, tool settled nothing" if steps
                                else "no memory, no tool")
                         self.on_event("ungrounded_claim",
@@ -429,7 +507,7 @@ class Agent:
             answer = "(no answer)"
         result = AgentResult(answer=answer, steps=steps, memories=mem_res.items, skills=skills,
                              tools_offered=decision.tools, recall_tier=mem_res.tier, decision=decision,
-                             model_used=model_used)
+                             model_used=model_used, evidence_refused=evidence_refused)
         self._learn(user_msg, result)
         self.brain.unload_idle_models()
         self.decider.maybe_unload()
@@ -559,7 +637,12 @@ class Agent:
                                                "tools": [s.call.name for s in result.steps]})
             self._last_stored.append(mem.id)
             declined = any(s.result.meta.get("decision") in {"declined", "deny"} for s in result.steps)
-            if result.steps and not declined:
+            # A turn the evidence judge refused is not a procedure. Asked for a battery cycle count
+            # it ran `system_info`, was told the output does not contain one, said so plainly — and
+            # filed "how to get a cycle count: run system_info" anyway, because `gave_up` does not
+            # recognise "the tool only shows X, not Y" as giving up. The judge already read that
+            # output; its refusal is the signal, and it needs no second spelling.
+            if result.steps and not declined and not result.evidence_refused:
                 learned = learn_skill(self.brain, user_msg, [s.call for s in result.steps],
                                       [s.result.ok for s in result.steps],
                                       [s.result.output for s in result.steps], result.answer,

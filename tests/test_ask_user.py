@@ -13,7 +13,7 @@ import threading
 from http.server import ThreadingHTTPServer
 
 import pytest
-from conftest import FakeLLM, tool_call
+from conftest import FakeLLM, evidenced, tool_call
 
 from mastisk.agent import Agent
 from mastisk.client import DaemonClient
@@ -127,8 +127,8 @@ def test_each_turn_starts_with_a_clean_slate(cfg, brain):
     """A question answered yesterday may be worth asking again; one answered this turn is not."""
     reg = build_registry(include_web=False, include_mac=True)
     prompts: list[str] = []
-    llm = FakeLLM([tool_call("ask_user", question="Which one?"), "Thanks.",
-                   tool_call("ask_user", question="Which one?"), "Thanks."])
+    llm = FakeLLM([tool_call("ask_user", question="Which one?"), "Thanks.", evidenced(),
+                   tool_call("ask_user", question="Which one?"), "Thanks.", evidenced()])
     agent = Agent(cfg, brain, llm, reg, confirm=lambda *a: True,
                   ask=lambda q, r="": prompts.append(q) or "the first")
     agent.run("do the thing")

@@ -14,12 +14,21 @@ behind it and no tool call to check.
 from __future__ import annotations
 
 import pytest
-from conftest import FakeLLM, tool_call
+from conftest import FakeLLM, evidenced, judged, tool_call
 
 from mastisk.agent import Agent
-from mastisk.agent.loop import asserts_tech_fact, claims_stale_knowledge
+from mastisk.agent.loop import (
+    Step,
+    asserts_tech_fact,
+    claims_stale_knowledge,
+    evidence_holds,
+    produced_evidence,
+)
+from mastisk.agent.skills import gave_up
+from mastisk.llm.base import ToolCall
 from mastisk.memory import Kind
 from mastisk.tools import build_registry
+from mastisk.tools.base import ToolResult
 
 
 def make_agent(cfg, brain, script, web=True):
@@ -251,3 +260,77 @@ def test_a_tool_that_did_answer_is_left_alone(cfg, brain):
     res = agent.run("what does the command 'uv tool dir' do?")
     assert [s.call.name for s in res.steps] == ["shell"]
     assert "directory" in res.answer
+
+
+# ------------------------------------------------------- the word is there; the fact is not
+# `produced_evidence` asks whether any word of the question appears in any output. A lie passes
+# that as easily as an answer, which is how "cycle count 1,380" shipped behind a `pmset` reading
+# that gives the charge and nothing else. The judge is the confirming step for exactly this shape.
+BATTERY = 'echo "Now drawing from Battery Power; 54%; discharging"'
+
+
+def test_a_shared_word_is_not_evidence_and_the_judge_says_so(cfg, brain):
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command=BATTERY),
+        "Your battery has a cycle count of 1,380.",   # nothing in that output says so
+        evidenced("no"),                              # the judge refuses it
+        "That reading gives the charge, not the cycle count.",
+        evidenced(), judged()])
+    events: list[str] = []
+    agent.on_event = lambda kind, data: events.append(kind)
+
+    res = agent.run("what is my battery cycle count?")
+    assert produced_evidence(res.steps, "what is my battery cycle count?"), \
+        "the cheap gate must pass here, or this test is exercising nothing"
+    assert "ungrounded_claim" in events, "the judge's refusal must reach the pushback"
+    assert "1,380" not in res.answer
+
+
+def test_the_judge_is_not_asked_to_agree_with_a_no(cfg, brain):
+    """When the cheap gate already says no the pushback fires anyway, so a second opinion is three
+    seconds spent to change nothing. The event is the proof it was skipped."""
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command='echo "totally unrelated"'),
+        "The newest macOS is 26.4.",
+        "I could not establish that.", judged()])
+    events: list[str] = []
+    agent.on_event = lambda kind, data: events.append(kind)
+
+    res = agent.run("what is the newest macOS version?")
+    assert not produced_evidence(res.steps, "what is the newest macOS version?")
+    assert "evidence_judged" not in events
+    assert "ungrounded_claim" in events
+
+
+def test_a_judge_that_cannot_answer_lets_the_turn_through(cfg, brain):
+    """Fails open on purpose. This gate catches a particular kind of invention; it must not turn
+    every answer into a pushback because Ollama is down."""
+    class Broken:
+        def chat(self, *a, **k):
+            raise RuntimeError("ollama is not running")
+
+    assert evidence_holds(Broken(), cfg, "what kernel is this?",
+                          [Step(call=ToolCall(name="shell", arguments={"command": "uname"}),
+                                result=ToolResult(ok=True, output="Darwin"))]) is True
+
+
+def test_a_refused_turn_is_not_filed_as_a_procedure(cfg, brain):
+    """The live failure this came from. Asked for a battery cycle count it ran `system_info`, was
+    told the output has no cycle count, answered honestly that the tool does not show one — and
+    filed "how to get a cycle count: run system_info" regardless, because `gave_up` does not read
+    "the tool only shows X, not Y" as giving up. The judge had already said so; nothing asked it."""
+    honest = ("The system_info tool only shows the current battery percentage, not the cycle "
+              "count. You would need the System Information app for that.")
+    assert not gave_up(honest), "if this ever starts firing, this test is no longer the guard"
+
+    agent, _ = make_agent(cfg, brain, [
+        tool_call("shell", command=BATTERY),
+        "Your battery has a cycle count of 1,380.",
+        evidenced("no"),
+        honest,
+        judged()])
+    res = agent.run("what is my battery cycle count?")
+
+    assert res.evidence_refused
+    assert res.learned_skill is None, "a turn whose output never held the answer is not a procedure"
+    assert not [m for m in brain.memories() if m.kind == Kind.PROCEDURAL]

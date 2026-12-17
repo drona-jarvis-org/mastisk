@@ -113,3 +113,15 @@ def brain(cfg: Config, clock: Clock) -> Brain:
     b = Brain(cfg, HashingEmbedder(cfg.embed.dim), clock=clock)
     yield b
     b.close()
+
+
+def evidenced(verdict: str = "yes") -> dict[str, str]:
+    """The evidence judge's verdict, as the scripted reply right after an answer that ran tools.
+
+    `produced_evidence` only screens — it asks whether any word of the question turns up in any
+    output, which a lie passes as easily as an answer. When it says yes the model is asked to
+    confirm, so a turn that runs a tool and answers now spends one call here, BEFORE the skill
+    judge's `judged()`. Both are gates, and a gate nobody can see in the test that depends on it is
+    a gate that quietly stops working.
+    """
+    return {"verdict": verdict, "reason": "test"}
