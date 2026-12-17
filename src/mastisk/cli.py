@@ -68,7 +68,26 @@ def _auto_yes(tool: str, description: str, verdict: Verdict) -> bool:
     return True
 
 
+# A shell command or an AppleScript is the one piece of a turn the user most needs to read in full:
+# it is the thing that actually ran on their machine. Truncating it to 120 characters, as this did,
+# cut the end off every pipeline — and the end of a pipeline is where the damage would be.
+def _call_text(name: str, args: dict[str, Any], *, full: bool) -> str:
+    if name == "shell":
+        return str(args.get("command", ""))
+    if name == "applescript":
+        script = str(args.get("script", ""))
+        return script if full else " ".join(script.split())[:200]
+    rendered = json.dumps(args, ensure_ascii=False)
+    return rendered if full else rendered[:200]
+
+
 def _event_printer(verbose: bool):
+    """What the user sees while a turn runs.
+
+    Quiet by default — tool calls and the two pushbacks, because those are things happening *to*
+    their machine or on their behalf and should never be silent. Everything else is verbose, where
+    the point is to be able to answer "why did it do that" afterwards without reading the log.
+    """
     def on_event(kind: str, data: dict[str, Any]) -> None:
         if kind == "decide" and verbose:
             sig = data.get("signals") or {}
@@ -77,16 +96,32 @@ def _event_printer(verbose: bool):
         elif kind == "recall" and verbose:
             console.print(f"[dim]recall: {data['count']} memories from {data['tier']} tier in {data['ms']:.0f} ms,"
                           f" {data['skills']} skill hint(s)[/dim]")
+        elif kind == "thinking" and verbose:
+            console.print(Panel(data.get("text", "").strip() or "(nothing)", title="thinking",
+                                border_style="magenta", title_align="left"))
+        elif kind == "corrected":
+            console.print(f"[yellow]! you said that was wrong — retracted {data.get('retracted', 0)} "
+                          f"memorie(s) and going back to the tools[/yellow]")
         elif kind == "unearned_claim":
             console.print("[yellow]! claimed an action without calling a tool — pushing back[/yellow]"
                           f"[dim] {data.get('answer', '')[:90]}[/dim]")
+        elif kind == "ungrounded_claim":
+            console.print(f"[yellow]! answering with nothing to go on ({data.get('why', '?')}) — "
+                          f"pushing back[/yellow][dim] {data.get('answer', '')[:90]}[/dim]")
         elif kind == "tool_start":
-            args = data["args"].get("command") if data["name"] == "shell" else json.dumps(data["args"])[:120]
-            console.print(f"[cyan]→ {data['name']}[/cyan] [dim]{args}[/dim]")
-        elif kind == "tool_end" and verbose:
-            out = data["output"].strip().splitlines()
-            preview = "\n".join(out[:6]) + ("\n…" if len(out) > 6 else "")
-            console.print(f"[{'green' if data['ok'] else 'red'}]{preview}[/]")
+            console.print(f"[cyan]→ {data['name']}[/cyan] [dim]{_call_text(data['name'], data['args'], full=verbose)}[/dim]")
+        elif kind == "tool_end":
+            decision = data.get("decision")
+            if verbose:
+                out = data["output"].strip().splitlines()
+                preview = "\n".join(out[:40]) + ("\n…" if len(out) > 40 else "")
+                console.print(f"[{'green' if data['ok'] else 'red'}]{preview}[/]")
+                console.print(f"[dim]  {data['name']}: {'ok' if data['ok'] else 'failed'}"
+                              f"{f' · {decision}' if decision else ''} · {data.get('ms', 0):.0f} ms[/dim]")
+            elif decision in {"deny", "declined"}:
+                # Never silent: the user has to know a step was refused, or the answer that follows
+                # looks like it simply chose not to bother.
+                console.print(f"[red]  {data['name']}: {decision}[/red]")
     return on_event
 
 
@@ -120,7 +155,7 @@ def main(ctx: typer.Context, version: bool = typer.Option(False, "--version")) -
 
 
 HELP = """[bold]Commands[/bold]: /memory <query> · /recent · /stats · /sleep · /forget <id> · /mode strict|balanced|trusted
-/verbose · /reset (clear conversation) · /status · /unload · /exit"""
+/verbose · /think · /reset (clear conversation) · /status · /unload · /exit"""
 BYE = "[dim]bye — run `mastisk sleep` (or install the nightly service) to consolidate.[/dim]"
 
 
@@ -237,6 +272,11 @@ def _slash(rt, msg: str, state: dict[str, Any]) -> bool:
     elif cmd == "/verbose":
         state["verbose"] = not state["verbose"]
         console.print(f"verbose: {state['verbose']}")
+    elif cmd == "/think":
+        state["think"] = not state.get("think", False)
+        rt.cfg.llm.think = state["think"]
+        console.print(f"thinking: {state['think']}"
+                      + ("  [dim](shown under /verbose; slower)[/dim]" if state["think"] else ""))
     elif cmd == "/reset":
         rt.agent.reset()
         console.print("conversation cleared (memories kept)")
@@ -303,6 +343,11 @@ def _slash_daemon(client, msg: str, state: dict[str, Any]) -> bool:
         elif cmd == "/verbose":
             state["verbose"] = not state["verbose"]
             console.print(f"verbose: {state['verbose']}")
+        elif cmd == "/think":
+            state["think"] = not state.get("think", False)
+            client.set_think(state["think"])
+            console.print(f"thinking: {state['think']}"
+                          + ("  [dim](shown under /verbose; slower)[/dim]" if state["think"] else ""))
         elif cmd == "/reset":
             client.reset()
             console.print("conversation cleared (memories kept)")

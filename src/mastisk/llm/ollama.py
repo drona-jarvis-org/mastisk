@@ -14,6 +14,7 @@ from mastisk.llm.base import (
     LLMResponse,
     ToolCall,
     ToolsUnsupportedError,
+    extract_thinking,
     normalize_arguments,
     strip_thinking,
 )
@@ -86,7 +87,11 @@ class OllamaClient:
             for c in (msg.get("tool_calls") or [])
             if c.get("function", {}).get("name")
         ]
-        return LLMResponse(content=strip_thinking(msg.get("content", "")), tool_calls=calls, raw=data)
+        # Ollama returns reasoning in its own `thinking` field when `think` is on; older builds and
+        # some models inline it in the content as <think>…</think>. Both are read.
+        raw_content = msg.get("content", "")
+        return LLMResponse(content=strip_thinking(raw_content), tool_calls=calls, raw=data,
+                           thinking=str(msg.get("thinking") or extract_thinking(raw_content)).strip())
 
     def _post_chat(self, payload: dict[str, Any]) -> dict[str, Any]:
         for _attempt in range(3):

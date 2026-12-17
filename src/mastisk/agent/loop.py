@@ -429,9 +429,11 @@ class Agent:
                     result = ToolResult(False, "You already ran exactly this twice. Use the results you have.")
                 else:
                     self.on_event("tool_start", {"name": call.name, "args": call.arguments})
+                    t_step = time.perf_counter()
                     result = self.registry.execute(call, self.ctx)
                     self.on_event("tool_end", {"name": call.name, "ok": result.ok, "output": result.output,
-                                               "decision": result.meta.get("decision")})
+                                               "decision": result.meta.get("decision"),
+                                               "ms": (time.perf_counter() - t_step) * 1000})
                 steps.append(Step(call, result))
                 messages.append(self._tool_msg(call, result))
                 tool = self.registry.get(call.name)
@@ -459,10 +461,22 @@ class Agent:
         self.history.clear()
 
     # ------------------------------------------------------------------ deciding
+    def _said_to_itself(self, resp: LLMResponse) -> LLMResponse:
+        """Surface the model's reasoning to whoever is watching, then carry on.
+
+        Only ever reaches anyone when `llm.think` is on, which it is not by default — thinking costs
+        real time on a 2B model for an agent that mostly does not need it. But when something has
+        gone wrong, the step between the question and the tool call is the one part of the turn that
+        was previously invisible, and it is usually where the answer to "why did it do that" is.
+        """
+        if resp.thinking:
+            self.on_event("thinking", {"text": resp.thinking})
+        return resp
+
     def _decide(self, messages: list[dict[str, Any]], tools: list[Any]) -> LLMResponse:
         if self.tool_mode == "native":
             try:
-                return self.llm.chat(messages, tools=[t.spec() for t in tools])
+                return self._said_to_itself(self.llm.chat(messages, tools=[t.spec() for t in tools]))
             except ToolsUnsupportedError:
                 log.warning("model %s has no native tool calling; switching to JSON protocol", self.llm.model)
                 self.tool_mode = "json"
@@ -471,11 +485,14 @@ class Agent:
     def _decide_json(self, messages: list[dict[str, Any]], tools: list[Any]) -> LLMResponse:
         msgs = [dict(m) for m in messages]
         msgs[0] = {"role": "system", "content": msgs[0]["content"] + prompts.json_protocol_block(tools)}
-        resp = self.llm.chat(self._flatten_for_json(msgs), json_schema=prompts.ACTION_SCHEMA)
+        resp = self._said_to_itself(self.llm.chat(self._flatten_for_json(msgs),
+                                                  json_schema=prompts.ACTION_SCHEMA))
         try:
             obj = extract_json(resp.content)
         except ValueError:
-            return LLMResponse(content=resp.content, raw=resp.raw)  # treat as plain answer
+            # thinking carried through: dropping it here hid the reasoning of exactly the turns that
+            # went wrong enough to fall out of the protocol.
+            return LLMResponse(content=resp.content, raw=resp.raw, thinking=resp.thinking)
         if isinstance(obj, dict) and obj.get("action") == "tool" and obj.get("tool"):
             args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
             return LLMResponse(content="", tool_calls=[ToolCall(name=str(obj["tool"]), arguments=args)], raw=resp.raw)

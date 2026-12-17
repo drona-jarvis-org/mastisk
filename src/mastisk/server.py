@@ -182,6 +182,9 @@ def make_handler(daemon: Daemon, token: str, on_shutdown: Any = None) -> type[Ba
                     else:
                         rt.cfg.safety.mode = mode  # type: ignore[assignment]
                         self._send(200, {"ok": True, "mode": mode})
+                elif path == "/think":
+                    rt.cfg.llm.think = bool(body["on"])
+                    self._send(200, {"ok": True, "think": rt.cfg.llm.think})
                 elif path == "/reset":
                     rt.agent.reset()
                     self._send(200, {"ok": True})

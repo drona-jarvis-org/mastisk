@@ -121,6 +121,9 @@ class DaemonClient:
     def recall(self, query: str, k: int = 8, reinforce: bool = True) -> dict[str, Any]:
         return self._post("/recall", {"query": query, "k": k, "reinforce": reinforce})
 
+    def set_think(self, on: bool) -> dict[str, Any]:
+        return self._post("/think", {"on": on})
+
     def forget(self, mem_id: str, hard: bool = True) -> dict[str, Any]:
         return self._post("/forget", {"id": mem_id, "hard": hard})
 

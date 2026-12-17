@@ -40,6 +40,10 @@ class LLMResponse:
     content: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # The model's reasoning, kept rather than binned. `strip_thinking` has always taken it out of
+    # the answer, which is right — it is not an answer — but taking it out and throwing it away are
+    # different things, and the one place it is genuinely wanted is someone watching the agent work.
+    thinking: str = ""
 
 
 class LLM(Protocol):
@@ -61,6 +65,16 @@ class LLM(Protocol):
 
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+_THINK_BODY = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+
+
+def extract_thinking(text: str) -> str:
+    """The reasoning `strip_thinking` is about to remove.
+
+    Only closed blocks. An unterminated `<think>` means the output was cut off mid-thought, and half
+    a thought shown as if it were the whole one is worse than showing none.
+    """
+    return "\n".join(m.strip() for m in _THINK_BODY.findall(text or "")).strip()
 
 
 def strip_thinking(text: str) -> str:
